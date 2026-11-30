@@ -401,7 +401,7 @@ export class Matchmaker {
       const oi = this.q1.findIndex(x => !e.dev || x.dev !== e.dev), other = oi >= 0 ? this.q1.splice(oi, 1)[0] : null;
       if (other) { clearTimeout(other.timer); const code = 'Q' + rid(7); for (const x of [other, e]) this.send(x, { t: 'go', code, mode: '1v1', exp: 2 }); return; }
       this.q1.push(e);
-      e.timer = setTimeout(() => { const i = this.q1.indexOf(e); if (i >= 0) { this.q1.splice(i, 1); this.send(e, { t: 'none' }); } }, 25000);   // 25s for a real player before a Ranked Rival steps in
+      e.timer = setTimeout(() => { const i = this.q1.indexOf(e); if (i >= 0) { this.q1.splice(i, 1); this.send(e, { t: 'none' }); } }, 10000);   // 10s for a real player before a Ranked Rival steps in
     } else if (d.mode === '2v2') {
       // a team-up duo is waiting for opponents: go play them
       const duo = this.qd.find(x => x.sent < 2);
