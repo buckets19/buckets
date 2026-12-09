@@ -16,7 +16,10 @@ async function pbkdf(pass, salt) {
   return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc('od|' + salt), iterations: 100000 }, k, 256));
 }
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
-const START_MMR = 500, PLACEMENT = 5;
+// Ranks (shown by the game): Bronze, Silver, Gold, Platinum, Diamond, Champion, Overdrive; 100 MMR a tier, five divisions of 20.
+// Beat an equal and you go up about one division (+20); lose to one and you drop one. Upsets move more, expected results less.
+const START_MMR = 140, PLACEMENT = 5, SCALE = 200, K_RANKED = 40, K_PLACE = 70;
+const upgrade = u => { if (u.v === 2) return false; for (const m of [1, 2]) u['m' + m] = Math.max(0, Math.round(START_MMR + (u['m' + m] - 500) * .3)); u.v = 2; return true; };
 const pub = u => ({ n: u.n, m1: u.m1, m2: u.m2, g1: u.g1, g2: u.g2, w1: u.w1, w2: u.w2 });
 const cl = (v, a, b) => v < a ? a : v > b ? b : v;
 
@@ -41,16 +44,16 @@ export class OdAccounts {
       if (path === 'signup') {
         if (u) return J({ error: 'taken' });
         const s = hex(crypto.getRandomValues(new Uint8Array(16)));
-        const nu = { n: name, s, h: await pbkdf(pass, s), m1: START_MMR, m2: START_MMR, g1: 0, g2: 0, w1: 0, w2: 0, c: now };
+        const nu = { n: name, s, h: await pbkdf(pass, s), m1: START_MMR, m2: START_MMR, g1: 0, g2: 0, w1: 0, w2: 0, c: now, v: 2 };
         if (await this.st.get('u:' + k)) return J({ error: 'taken' });
         await this.st.put('u:' + k, nu); this.lb = null;
         return J({ ok: true, tok: await this.issue(k), prof: pub(nu) });
       }
       if (!u || await pbkdf(pass, u.s) !== u.h) { t.n++; this.tries.set(k, t); return J({ error: 'wrong' }); }
-      this.tries.delete(k);
+      this.tries.delete(k); if (upgrade(u)) await this.st.put('u:' + k, u);
       return J({ ok: true, tok: await this.issue(k), prof: pub(u) });
     }
-    if (path === 'me' || path === 'chk') { const r = await this.user(b.tok); return r ? J({ ok: true, prof: pub(r.u) }) : J({ error: 'auth' }); }
+    if (path === 'me' || path === 'chk') { const r = await this.user(b.tok); if (!r) return J({ error: 'auth' }); if (upgrade(r.u)) await this.st.put('u:' + r.k, r.u); return J({ ok: true, prof: pub(r.u) }); }
     if (path === 'logout') { if (typeof b.tok === 'string') await this.st.delete('t:' + await sha(b.tok)); return J({ ok: true }); }
     if (path === 'lb') {
       if (!this.lb || Date.now() - this.lbT > 60000) {
@@ -65,13 +68,13 @@ export class OdAccounts {
       const m = b.mode === '1v1' ? 1 : 2, teams = b.teams, w = b.winner;
       if (!Array.isArray(teams) || teams.length !== 2) return J({ error: 'bad' }, 400);
       const users = [[], []];
-      for (let t = 0; t < 2; t++) for (const p of teams[t]) { if (p.cpu) { users[t].push({ cpu: true, m: p.m }); continue; } const u = await this.st.get('u:' + String(p.n).toLowerCase()); users[t].push(u ? { u, k: String(p.n).toLowerCase(), m: u['m' + m] } : { cpu: true, m: START_MMR }); }
+      for (let t = 0; t < 2; t++) for (const p of teams[t]) { if (p.cpu) { users[t].push({ cpu: true, m: p.m }); continue; } const u = await this.st.get('u:' + String(p.n).toLowerCase()); if (u) upgrade(u); users[t].push(u ? { u, k: String(p.n).toLowerCase(), m: u['m' + m] } : { cpu: true, m: START_MMR }); }
       const avg = t => users[t].reduce((s, x) => s + x.m, 0) / Math.max(1, users[t].length);
       const out = {};
       for (let t = 0; t < 2; t++) {
-        const exp = 1 / (1 + Math.pow(10, (avg(1 - t) - avg(t)) / 400)), won = t === w ? 1 : 0;
+        const exp = 1 / (1 + Math.pow(10, (avg(1 - t) - avg(t)) / SCALE)), won = t === w ? 1 : 0;
         for (const x of users[t]) { if (x.cpu) continue; const u = x.u, g = u['g' + m];
-          const K = g < PLACEMENT ? 60 : 32; let d = Math.round(K * (won - exp)); d = won ? Math.max(4, d) : Math.min(-4, d);
+          const K = g < PLACEMENT ? K_PLACE : K_RANKED; let d = Math.round(K * (won - exp)); d = won ? cl(d, 6, 36) : cl(d, -36, -6);
           const old = u['m' + m]; u['m' + m] = Math.max(0, old + d); u['g' + m] = g + 1; if (won) u['w' + m]++;
           await this.st.put('u:' + x.k, u); out[u.n] = { o: old, m: u['m' + m], g: u['g' + m] }; }
       }
@@ -85,7 +88,7 @@ const acct = env => env.ODACC.get(env.ODACC.idFromName('global'));
 const askAcct = (env, path, body) => acct(env).fetch('https://od/' + path, { method: 'POST', body: JSON.stringify(body) }).then(r => r.json());
 
 // ------------------------------------------------------------------ matchmaking
-const SOLO_WAIT = 10000;   // nobody to play: CPUs step in after this long
+const CPU_FILL_MS = 0;   // 0 = ranked is real players only. Set to e.g. 30000 to let CPUs fill a match after 30s with nobody around
 export class OdMatchmaker {
   constructor(state, env) { this.env = env; this.q = { '1v1': [], '2v2': [] }; this.timer = null; }
   async fetch(req) {
@@ -100,7 +103,7 @@ export class OdMatchmaker {
       if (!r || !r.ok) { try { ws.send('{"t":"err","e":"auth"}'); ws.close(1000); } catch (e) {} return; }
       for (const m in this.q) this.q[m] = this.q[m].filter(e => { if (e.n.toLowerCase() === r.prof.n.toLowerCase()) { try { e.ws.close(1000); } catch (x) {} return false; } return true; });
       me = { ws, n: r.prof.n, m: mode === '1v1' ? r.prof.m1 : r.prof.m2, t0: Date.now(), mode };
-      this.q[mode].push(me); try { ws.send(JSON.stringify({ t: 'queued', n: this.q[mode].length })); } catch (e) {}
+      this.q[mode].push(me); this.told = 0;
       this.kick();
     });
     const gone = () => { if (me) this.q[me.mode] = this.q[me.mode].filter(e => e !== me); };
@@ -114,13 +117,14 @@ export class OdMatchmaker {
       const need = mode === '1v1' ? 2 : 4;
       for (let guard = 0; guard < 50 && this.q[mode].length; guard++) {
         const Q = this.q[mode].sort((a, b) => a.t0 - b.t0);
-        const a = Q[0], wait = (now - a.t0) / 1000, range = 150 + wait * 25;
+        const a = Q[0], wait = (now - a.t0) / 1000, range = 40 + wait * 8;   // widen the search the longer someone waits
         const near = Q.filter(e => Math.abs(e.m - a.m) <= range);
         if (near.length >= need) { this.go(mode, near.slice(0, need)); continue; }
-        if (now - a.t0 >= SOLO_WAIT) { this.go(mode, mode === '1v1' ? [a] : near.slice(0, 3)); continue; }
+        if (CPU_FILL_MS && now - a.t0 >= CPU_FILL_MS) { this.go(mode, mode === '1v1' ? [a] : near.slice(0, 3)); continue; }
         break;
       }
     }
+    if (now - (this.told || 0) > 2000) { this.told = now; const s = JSON.stringify({ t: 'queued', n1: this.q['1v1'].length, n2: this.q['2v2'].length }); for (const m in this.q) for (const e of this.q[m]) try { e.ws.send(s); } catch (x) {} }
     if (!this.q['1v1'].length && !this.q['2v2'].length && this.timer) { clearInterval(this.timer); this.timer = null; }
   }
   go(mode, group) {
@@ -219,12 +223,13 @@ export class OdRoom {
     if (d.t === 'p') return this.send(ws, { t: 'P', ts: d.ts, k: this.tk });
     this.lastAct = Date.now();
     if (d.t === 'leave') { this.remove(id); try { ws.close(1000); } catch (e) {} return; }
+    if (d.t === 'ff') return this.forfeit(p);
     if (this.phase !== 'lobby' || this.kind !== 'private') return;
     if (d.t === 'team') { const t = 1 - p.team; if (this.count(t) < this.size) { p.team = t; this.push(); } return; }
     if (id !== this.host) return;
     switch (d.t) {
       case 'arena': if (ARENAS.includes(d.a)) { this.arena = d.a; this.push(); } return;
-      case 'diff': if (['rookie', 'pro', 'allstar'].includes(d.d)) { this.diff = d.d; this.push(); } return;
+      case 'diff': if (['rookie', 'pro', 'allstar', 'elite'].includes(d.d)) { this.diff = d.d; this.push(); } return;
       case 'size': { const n = d.n === 2 ? 2 : 1; if (n === 1 && (this.count(0) > 1 || this.count(1) > 1)) { for (const c of [...this.pl.values()].filter(x => x.cpu)) this.pl.delete(c.id); if (this.count(0) > 1 || this.count(1) > 1) return; }
         this.size = n; this.mode = n === 2 ? '2v2' : '1v1'; this.push(); } return;
       case 'addcpu': { const t = d.team === 1 ? 1 : 0; if (this.count(t) < this.size) { this.addCpu(t); this.push(); } } return;
@@ -267,12 +272,12 @@ export class OdRoom {
       else hum.forEach((p, i) => p.team = i % 2);
       const avg = hum.reduce((s, p) => s + p[m], 0) / Math.max(1, hum.length);
       for (const t of [0, 1]) while (this.count(t) < this.size) this.addCpu(t, Math.round(avg));
-      this.diff = avg < 650 ? 'rookie' : avg < 1250 ? 'pro' : 'allstar';
+      this.diff = avg < 200 ? 'rookie' : avg < 380 ? 'pro' : avg < 520 ? 'allstar' : 'elite';
     }
     const W = makeOdSim('high'); this.W = W; W.setDiff(this.diff);
     const order = [...this.pl.values()].sort((a, b) => a.team - b.team);
     W.cars.length = 0;
-    for (const p of order) { const c = W.mkCar(p.team); c.pid = p.id; c.name = p.n; c.cpu = !!p.cpu; W.cars.push(c); p.ci = W.cars.length - 1; p.q = []; p.cur = NEUTRAL; }
+    for (const p of order) { const c = W.mkCar(p.team); c.pid = p.id; c.name = p.n; c.cpu = !!p.cpu; W.cars.push(c); p.ci = W.cars.length - 1; p.q = []; p.cur = NEUTRAL; p.ff = false; }
     W.S.score = [0, 0]; W.S.clock = this.fast ? 6 : W.MATCH; W.S.ot = false; W.S.t = 0; W.kickoff(); W.S.cd = 3.5;
     this.tk = 0; this.ev = []; this.KC = []; this.KB = []; this.kcs = new Set(); this.kbs = new Set(); this.kv = 0; this.discover();
     this.phase = 'game'; this.overAt = 0; this.result = null;
@@ -338,9 +343,18 @@ export class OdRoom {
     const sp = Math.hypot(b.vx, b.vy); if (sp > 28) tags.push(Math.round(sp * 4.6) + ' KPH'); if (S.ot) tags.unshift('GOLDEN GOAL');
     this.ev.push({ k: 'goal', team, by, tags, x: r3(b.x), y: r3(b.y) });
   }
-  async end() {
-    const W = this.W, S = W.S; S.phase = 'over'; const w = S.score[0] > S.score[1] ? 0 : 1; this.overAt = Date.now();
-    const e = { k: 'end', w, sc: S.score.slice(), ot: S.ot };
+  forfeit(p) {
+    const W = this.W; if (!W || this.phase !== 'game' || W.S.phase === 'over') return;
+    if (this.tk < 20 * TPS) return this.send(p.ws, { t: 'note', m: 'You can forfeit after 20 seconds' });
+    p.ff = true; const mates = this.humans().filter(h => h.team === p.team && h.ws);
+    const yes = mates.filter(h => h.ff).length;
+    if (yes >= mates.length) return this.end(p.team);
+    for (const h of mates) this.send(h.ws, { t: 'note', m: p.n + ' wants to forfeit (' + yes + '/' + mates.length + '). Open the menu to agree.' });
+  }
+  async end(ffTeam) {
+    const W = this.W, S = W.S; if (S.phase === 'over' && this.result) return; S.phase = 'over';
+    const ff = ffTeam === 0 || ffTeam === 1, w = ff ? 1 - ffTeam : S.score[0] > S.score[1] ? 0 : 1; this.overAt = Date.now();
+    const e = { k: 'end', w, sc: S.score.slice(), ot: S.ot, ff: ff ? ffTeam : undefined };
     if (this.kind === 'ranked') {
       const teams = [[], []]; for (const c of W.cars) { const p = this.pl.get(c.pid); teams[c.team].push(c.cpu ? { cpu: true, m: p ? p[this.mode === '1v1' ? 'm1' : 'm2'] : START_MMR } : { n: c.name }); }
       try { const r = await askAcct(this.env, 'res', { mode: this.mode, teams, winner: w }); e.rr = r.rr || {}; } catch (x) { e.rr = {}; }

@@ -18,7 +18,8 @@ const MAXDRIVE=20.5,MAXBOOST=33.5,ACC=23.3,BRAKE=51,COAST=7.6,BOOSTACC=18.5,BOOS
 const JUMP=5.6,JUMPHOLD=13.5,DJ=4.6,FLIP=8.6,FLIPWIN=999,GS=1.1;   // Sideswipe-snappy: same full-jump height as RL but more of it comes instantly, so a tap pops; stronger dodges; GS runs the whole game 10% faster than real RL   // RL: 291.7 jump, +1458 while held (0.2s), 291.7 second jump, 500 dodge   // like Sideswipe: no time limit on your second jump / flip
 const STEP=1/120, MATCH=120;
 const TC=['#2f8cff','#ff8a1f'],TC2=['#1550c8','#d4520e'],TCL=['#bfe0ff','#ffd9b0'];   // blue defends the left goal, orange the right
-const DIFF={rookie:{react:.28,flip:.35,aerial:0,boost:.5,err:1.6,jump:.55},pro:{react:.14,flip:.7,aerial:.5,boost:.85,err:.8,jump:.85},allstar:{react:.07,flip:.92,aerial:.9,boost:1,err:.35,jump:1}};
+const DIFF={rookie:{react:.28,flip:.35,aerial:0,boost:.5,err:1.6,jump:.55},pro:{react:.14,flip:.7,aerial:.5,boost:.85,err:.8,jump:.85},allstar:{react:.08,flip:.95,aerial:.85,aSlack:1.2,boost:1,err:.6,jump:1,hitOff:.5,tt:1},
+ elite:{react:.05,flip:1,aerial:.9,aSlack:1.2,boost:1,err:.45,jump:1,hitOff:.5,tt:1,pflip:.5,pflipT:.25}};   // elite: power-flip shots into rolling balls, guided aerials, reads its real reach time
 let diff='pro',D=DIFF.pro;
 const clamp=(v,a,b)=>v<a?a:v>b?b:v,hyp=Math.hypot,rnd=Math.random,sgn=v=>v<0?-1:1;
 const wrap=a=>{while(a>Math.PI)a-=2*Math.PI;while(a<-Math.PI)a+=2*Math.PI;return a};
@@ -286,11 +287,16 @@ function cpuInput(c,dt){
  if(!c.ground){
   ai.jt+=dt;
   const dxb=ball.x-c.x,dyb=ball.y-c.y,db=hyp(dxb,dyb);
-  if(ai.mode==='aerial'&&db<14&&c.flipT<=0){
-   const tgt=aimPoint(c,A,.25);const phi=Math.atan2(tgt.y-c.y,tgt.x-c.x);
-   const fa=c.th+(c.dir<0?Math.PI:0),err=wrap(phi-fa);
-   inp.sx=Math.cos(phi);inp.sy=Math.sin(phi);inp.boost=Math.abs(err)<.7&&c.boost>0;
-   inp.jump=ai.jt<.2||(ai.jt>.28&&ai.jt<.34);if(ai.jt>.26&&ai.jt<.36){inp.sx=0;inp.sy=0}
+  if(ai.mode==='aerial'&&c.flipT<=0){
+   // fly to where the ball WILL be when I get there: the acceleration that closes the gap in the time left, plus what gravity takes away
+   const T=clamp((ai.tAt||S.t+.5)-S.t,.12,2.5),q=PRED[clamp(Math.round(T*60)-1,0,PRED.length-1)];
+   const gx=A*(L+1)-q.x,gy=YB+GH*.5-q.y,gl=hyp(gx,gy)||1,att=Math.abs(q.x-A*L)<24,ox=att?gx/gl:A,oy=att?gy/gl:.1;   // touch the side of the ball facing away from where it should go
+   const tx=q.x-ox*BR*.75,ty=q.y-oy*BR*.75;
+   let ax=2*(tx-c.x-c.vx*T)/(T*T),ay=2*(ty-c.y-c.vy*T)/(T*T)+GRAV;const al=hyp(ax,ay);
+   const phi=Math.atan2(ay,ax),fa=c.th+(c.dir<0?Math.PI:0),err=wrap(phi-fa);
+   inp.sx=Math.cos(phi);inp.sy=Math.sin(phi);inp.boost=c.boost>0&&Math.abs(err)<.55&&al>BOOSTAIR*.35;
+   if(T<.15&&db>5)ai.tAt=S.t+.4;   // missed the window: keep chasing a little longer
+   const j1=D.fastA?.1:.2,j2=D.fastA?.14:.28;inp.jump=ai.jt<j1||(ai.jt>j2&&ai.jt<j2+.06);if(ai.jt>j2-.02&&ai.jt<j2+.08){inp.sx=0;inp.sy=0}   // fast aerial: second jump right after the first
    if(db<2.9&&c.canFlip&&rnd()<D.flip){inp.jump=!c.prevJump;const k=norm2(dxb+A*1.5,dyb);inp.sx=k.x;inp.sy=k.y}
    return;
   }
@@ -324,9 +330,10 @@ function cpuInput(c,dt){
  if(sgn(dx)===c.dir&&(want>MAXDRIVE-1||Math.abs(dx)>9||hurry&&Math.abs(dx)>3)&&rnd()<D.boost)inp.boost=c.boost>3;
  // jump timing
  const p=ai.tp;
- if(p&&ai.mode==='aerial'&&need<ai.jumpLead&&Math.abs(dx)<6){inp.jump=true;ai.jt=0;return}
+ if(p&&ai.mode==='aerial'&&need<ai.jumpLead&&Math.abs(dx)<10){inp.jump=true;ai.jt=0;return}
  if(p&&ai.mode==='hit'){const rh=riseFor(p.y),lead=rh>.15?(tReach(Math.min(rh,JMAX[0]*.95),false)||.9):.08;
-  if(need<lead&&Math.abs(c.x-p.x)<BR+CH+2.2&&rnd()<D.jump){inp.jump=true;ai.jt=0}}
+  if(need<lead&&Math.abs(c.x-p.x)<BR+CH+2.2&&rnd()<D.jump){inp.jump=true;ai.jt=0}
+  else if(D.pflip&&rh<=.15&&need<D.pflipT&&Math.abs(c.x-p.x)<BR+CH+3.5&&c.dir===A&&A*c.vx>8&&rnd()<D.pflip){inp.jump=true;ai.jt=0}}   // power shot: flip into a rolling ball
  if(ai.mode==='back'||ai.mode==='shadow'){const s2=sgn(dx);   // ball between me and my own goal: look ahead so I don't drive into it and knock it in
   if(sgn(ball.x-c.x)===s2&&s2===-A){const sp=c.vx+(inp.boost?6:0)*s2;
    for(let i=0;i<54;i+=2){const q=PRED[i],ta=(i+1)/60,cx=c.x+sp*ta;if(Math.abs(q.x-cx)<BR+CH+.35&&q.y-BR<1.7){
@@ -345,6 +352,10 @@ function tReach(h,dj){for(const [t,y] of JTAB[dj?1:0])if(y>=h)return t;return nu
 const riseFor=y=>Math.max(0,y-BR-CV*1.6);   // how far my car has to rise for its roof to meet a ball at height y
 function norm2(x,y){const l=hyp(x,y)||1;return{x:x/l,y:y/l}}
 function aimPoint(c,A,k){const bx=ball.x+ball.vx*k,by=ball.y+ball.vy*k,att=Math.abs(bx-A*L)<24,d=att?norm2(A*(L+1)-bx,YB+GH*.5-by):{x:A,y:.1};return{x:bx-d.x*BR*.7,y:by-d.y*BR*.7}}   // hit the side of the ball away from where it should go: up into the high goal when attacking
+// how long driving to x really takes from how I'm moving now (speed, accel falling off toward top speed, boost, braking if going the wrong way)
+function travelT(c,tx,turn){const d0=tx-c.x,s=sgn(d0)||1;let d=Math.abs(d0),v=c.vx*s,t=turn,b=c.boost;const h=.04;
+ while(d>0&&t<3){const bo=b>0;let a=v<0?BRAKE:ACC*Math.max(.02,1-.9*v/MAXDRIVE)+(bo?BOOSTACC:0);v=Math.min(v+a*h,bo?MAXBOOST:Math.max(v,MAXDRIVE));if(bo)b-=34*h;d-=Math.max(0,v)*h;t+=h}return t}
+const aerT=y=>.3+Math.sqrt(2*Math.max(0,y-2)/11);   // rough time to fly up to height y (jump, double jump, boost)
 function plan(c,A){
  const ai=c.ai,post=-A*(L-6);
  {const mate=cars.find(o=>o!==c&&o.team===c.team);if(mate&&Math.abs(mate.x-ball.x)<Math.abs(c.x-ball.x)-1.5&&-A*ball.x<L*.6){ai.mode='shadow';ai.tx=clamp(ball.x-A*13,-L+3,L-3);ai.tt=.8;ai.tp=null;return}}
@@ -358,13 +369,13 @@ function plan(c,A){
  for(let i=2;i<180;i+=2){
   const p=PRED[i],t=(i+1)/60;
   if(t>threat)break;
-  const tx=p.x-A*(BR+CH*.7);
+  const tx=p.x-A*(BR+CH*(D.hitOff||.7));
   if(A*(c.x-tx)>.6)continue;                 // I'd have to drive through the ball: no
   const turn=sgn(tx-c.x)!==c.dir&&Math.abs(tx-c.x)>1?.3:0;
-  const travel=Math.abs(tx-c.x)/spd+turn;
+  const travel=D.tt?travelT(c,tx,turn):Math.abs(tx-c.x)/spd+turn;
   const m=riseFor(p.y)<JMAX[0]*.95?'hit':(p.y<H-2.5&&D.aerial>0?'aerial':null);
   if(!m)continue;
-  const extra=m==='aerial'?(p.y/9)*(1.2-D.aerial*.5):(p.y>2.5?.25:0);
+  const extra=m==='aerial'?aerT(p.y)*(D.aSlack||1):(p.y>2.5?.25:0);
   if(travel+extra<=t){chosen=p;ci=t;mode=m;break}
  }
  const wrong=A*(c.x-ball.x)>-.5;              // ball is between me and my goal
@@ -375,7 +386,7 @@ function plan(c,A){
   if(threat<99||wrong||-A*ball.x>L*.35){      // danger: get back in goal
    ai.mode=Math.abs(c.x-post)<2.5?'goalie':'back';ai.tx=post;ai.tt=.3;ai.tp=null;return}
   const p=PRED[60];ai.mode='shadow';ai.tx=clamp(p.x-A*7,-L+3,L-3);ai.tt=1;ai.tp=null;return}
- ai.mode=mode;ai.tp=chosen;ai.tt=ci;ai.tx=chosen.x-A*(BR+CH*.7)+errX;ai.jumpLead=.35+Math.sqrt(2*Math.max(0,chosen.y-3)/5.5);
+ ai.mode=mode;ai.tp=chosen;ai.tt=ci;ai.tAt=S.t+ci;ai.tx=chosen.x-A*(BR+CH*(D.hitOff||.7))+errX;ai.jumpLead=aerT(chosen.y);
 }
 
 // ================= first-launch training: step-by-step walkthrough with on-screen hand hints =================
@@ -456,5 +467,5 @@ function physStep(dt){const tut=TUT.on;for(const c of cars){if(tut&&c!==cars[0])
 const oppOf=c=>{let b=null,bd=1e9;for(const o of cars)if(o.team!==c.team){const d=Math.abs(o.x-ball.x);if(d<bd){bd=d;b=o}}return b||c};
 
 
-  return { L, H, BR, CV, YB, GH, RB, MATCH, GS, STEP, MAXBOOST, cars, ball, S, mkCar, kickoff, physStep, cpuPrep, cpuInput, setDiff: d => { if (DIFF[d]) { diff = d; D = DIFF[d]; } } };
+  return { L, H, BR, CV, YB, GH, RB, MATCH, GS, STEP, MAXBOOST, cars, ball, S, mkCar, kickoff, physStep, cpuPrep, cpuInput, setDiff: d => { if (DIFF[d]) { diff = d; D = DIFF[d]; } }, setD: o => { D = o; } };
 }
