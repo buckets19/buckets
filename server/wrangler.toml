@@ -40,3 +40,20 @@ class_name = "Profiles"
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["Profiles"]
+
+# 🚗 Overdrive
+[[durable_objects.bindings]]
+name = "ODACC"
+class_name = "OdAccounts"
+
+[[durable_objects.bindings]]
+name = "ODMM"
+class_name = "OdMatchmaker"
+
+[[durable_objects.bindings]]
+name = "ODROOM"
+class_name = "OdRoom"
+
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["OdAccounts", "OdMatchmaker", "OdRoom"]

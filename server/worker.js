@@ -11,6 +11,7 @@
 
 export { GameRoom, Matchmaker } from './game.js';
 export { Profiles } from './profiles.js';
+export { OdAccounts, OdMatchmaker, OdRoom } from './od.js';
 
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, GET, OPTIONS', 'access-control-allow-headers': 'content-type', 'cache-control': 'no-store' };
 
@@ -19,10 +20,25 @@ const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods
 const ALLOWED = new Set(['https://bucketsonline.site', 'https://www.bucketsonline.site', 'https://buckets19.github.io']);
 const okOrigin = (req, env) => { const o = req.headers.get('Origin') || ''; return ALLOWED.has(o) || (env && env.DEV === '1' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)); };
 
+// 🚗 Overdrive (overdrive100.github.io) shares this server: its own accounts, ranked queues and server-run matches under /od/
+const OD_ALLOWED = new Set(['https://overdrive100.github.io']);
+const odOrigin = (req, env) => { const o = req.headers.get('Origin') || ''; return OD_ALLOWED.has(o) || (env && env.DEV === '1' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)); };
+async function overdrive(req, env, url) {
+  if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
+  if (!odOrigin(req, env)) return new Response('unofficial copy of the game', { status: 403, headers: CORS });
+  const a = url.pathname.match(/^\/od\/api\/(signup|login|me|logout|lb)$/);
+  if (a) { const res = await env.ODACC.get(env.ODACC.idFromName('global')).fetch(req); const h = new Headers(res.headers); for (const k in CORS) h.set(k, CORS[k]); return new Response(res.body, { status: res.status, headers: h }); }
+  const g = url.pathname.match(/^\/od\/g\/([A-Za-z0-9]{4,12})$/);
+  if (g) return env.ODROOM.get(env.ODROOM.idFromName(g[1].toUpperCase())).fetch(req);
+  if (url.pathname === '/od/mm') return env.ODMM.get(env.ODMM.idFromName('mm')).fetch(req);
+  return new Response('not found', { status: 404, headers: CORS });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === '/ping') return new Response('ok', { headers: CORS });
+    if (url.pathname.startsWith('/od/')) return overdrive(req, env, url);
     if ((url.pathname.startsWith('/api/') || url.pathname.startsWith('/g/') || url.pathname === '/mm' || url.pathname.startsWith('/room/')) && req.method !== 'OPTIONS' && !okOrigin(req, env))
       return new Response('unofficial copy of the game', { status: 403, headers: CORS });
     // accounts: unique names + cloud saves (one Durable Object holds them all)

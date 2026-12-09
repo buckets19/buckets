@@ -1,0 +1,358 @@
+// 🚗 Overdrive online: accounts, ranked matchmaking and server-run matches.
+//   /od/api/*   OdAccounts (one for everyone): sign up, log in, profile, leaderboard, ranked results
+//   /od/mm      OdMatchmaker (one for everyone): ranked 1v1 / 2v2 queues; CPUs fill in when nobody's around
+//   /od/g/CODE  OdRoom (one per code): private lobbies and matches. The server runs the real game physics
+//               (od_sim.js is built from overdrive/index.html); phones send stick input, get world snapshots.
+import { makeOdSim } from './od_sim.js';
+
+const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } });
+const enc = s => new TextEncoder().encode(s);
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+const CODE_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const rcode = (n, abc = CODE_ABC) => [...crypto.getRandomValues(new Uint8Array(n))].map(x => abc[x % abc.length]).join('');
+const sha = async s => hex(await crypto.subtle.digest('SHA-256', enc('odtok|' + s)));
+async function pbkdf(pass, salt) {
+  const k = await crypto.subtle.importKey('raw', enc(pass), 'PBKDF2', false, ['deriveBits']);
+  return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc('od|' + salt), iterations: 100000 }, k, 256));
+}
+const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
+const START_MMR = 500, PLACEMENT = 5;
+const pub = u => ({ n: u.n, m1: u.m1, m2: u.m2, g1: u.g1, g2: u.g2, w1: u.w1, w2: u.w2 });
+const cl = (v, a, b) => v < a ? a : v > b ? b : v;
+
+// ------------------------------------------------------------------ accounts
+export class OdAccounts {
+  constructor(state) { this.st = state.storage; this.tries = new Map(); this.lb = null; this.lbT = 0; }
+  async user(tok) { if (typeof tok !== 'string' || !/^[a-f0-9]{48}$/.test(tok)) return null; const k = await this.st.get('t:' + await sha(tok)); if (!k) return null; const u = await this.st.get('u:' + k); return u ? { k, u } : null; }
+  async issue(k) { const tok = hex(crypto.getRandomValues(new Uint8Array(24))); await this.st.put('t:' + await sha(tok), k); return tok; }
+  async fetch(req) {
+    if (req.method !== 'POST') return J({ error: 'post only' }, 405);
+    const path = new URL(req.url).pathname.split('/').pop();
+    let b; try { b = await req.json(); } catch (e) { return J({ error: 'bad json' }, 400); }
+    b = b || {};
+    if (path === 'signup' || path === 'login') {
+      const name = String(b.name || '').trim(), pass = String(b.pass || ''), k = name.toLowerCase();
+      if (!NAME_RE.test(name)) return J({ error: 'name' });
+      if (pass.length < 4 || pass.length > 64) return J({ error: 'pass' });
+      // slow down password guessing: 8 tries per name every 5 minutes
+      const now = Date.now(), t = this.tries.get(k) || { n: 0, t: now }; if (now - t.t > 300000) { t.n = 0; t.t = now; }
+      if (path === 'login' && t.n >= 8) return J({ error: 'wait' });
+      const u = await this.st.get('u:' + k);
+      if (path === 'signup') {
+        if (u) return J({ error: 'taken' });
+        const s = hex(crypto.getRandomValues(new Uint8Array(16)));
+        const nu = { n: name, s, h: await pbkdf(pass, s), m1: START_MMR, m2: START_MMR, g1: 0, g2: 0, w1: 0, w2: 0, c: now };
+        if (await this.st.get('u:' + k)) return J({ error: 'taken' });
+        await this.st.put('u:' + k, nu); this.lb = null;
+        return J({ ok: true, tok: await this.issue(k), prof: pub(nu) });
+      }
+      if (!u || await pbkdf(pass, u.s) !== u.h) { t.n++; this.tries.set(k, t); return J({ error: 'wrong' }); }
+      this.tries.delete(k);
+      return J({ ok: true, tok: await this.issue(k), prof: pub(u) });
+    }
+    if (path === 'me' || path === 'chk') { const r = await this.user(b.tok); return r ? J({ ok: true, prof: pub(r.u) }) : J({ error: 'auth' }); }
+    if (path === 'logout') { if (typeof b.tok === 'string') await this.st.delete('t:' + await sha(b.tok)); return J({ ok: true }); }
+    if (path === 'lb') {
+      if (!this.lb || Date.now() - this.lbT > 60000) {
+        const all = [...(await this.st.list({ prefix: 'u:' })).values()];
+        const top = m => all.filter(u => u['g' + m] >= PLACEMENT).sort((a, z) => z['m' + m] - a['m' + m]).slice(0, 50).map(u => ({ n: u.n, m: u['m' + m], g: u['g' + m], w: u['w' + m] }));
+        this.lb = { '1': top(1), '2': top(2), players: all.length }; this.lbT = Date.now();
+      }
+      return J({ ok: true, ...this.lb });
+    }
+    // internal only (the worker never routes here): a ranked match ended
+    if (path === 'res') {
+      const m = b.mode === '1v1' ? 1 : 2, teams = b.teams, w = b.winner;
+      if (!Array.isArray(teams) || teams.length !== 2) return J({ error: 'bad' }, 400);
+      const users = [[], []];
+      for (let t = 0; t < 2; t++) for (const p of teams[t]) { if (p.cpu) { users[t].push({ cpu: true, m: p.m }); continue; } const u = await this.st.get('u:' + String(p.n).toLowerCase()); users[t].push(u ? { u, k: String(p.n).toLowerCase(), m: u['m' + m] } : { cpu: true, m: START_MMR }); }
+      const avg = t => users[t].reduce((s, x) => s + x.m, 0) / Math.max(1, users[t].length);
+      const out = {};
+      for (let t = 0; t < 2; t++) {
+        const exp = 1 / (1 + Math.pow(10, (avg(1 - t) - avg(t)) / 400)), won = t === w ? 1 : 0;
+        for (const x of users[t]) { if (x.cpu) continue; const u = x.u, g = u['g' + m];
+          const K = g < PLACEMENT ? 60 : 32; let d = Math.round(K * (won - exp)); d = won ? Math.max(4, d) : Math.min(-4, d);
+          const old = u['m' + m]; u['m' + m] = Math.max(0, old + d); u['g' + m] = g + 1; if (won) u['w' + m]++;
+          await this.st.put('u:' + x.k, u); out[u.n] = { o: old, m: u['m' + m], g: u['g' + m] }; }
+      }
+      this.lb = null;
+      return J({ ok: true, rr: out });
+    }
+    return J({ error: 'unknown' }, 404);
+  }
+}
+const acct = env => env.ODACC.get(env.ODACC.idFromName('global'));
+const askAcct = (env, path, body) => acct(env).fetch('https://od/' + path, { method: 'POST', body: JSON.stringify(body) }).then(r => r.json());
+
+// ------------------------------------------------------------------ matchmaking
+const SOLO_WAIT = 10000;   // nobody to play: CPUs step in after this long
+export class OdMatchmaker {
+  constructor(state, env) { this.env = env; this.q = { '1v1': [], '2v2': [] }; this.timer = null; }
+  async fetch(req) {
+    if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return new Response('websocket only', { status: 426 });
+    const [client, ws] = Object.values(new WebSocketPair()); ws.accept();
+    let me = null;
+    ws.addEventListener('message', async ev => {
+      let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
+      if (!d || d.t !== 'q' || me) return;
+      const mode = d.mode === '1v1' ? '1v1' : '2v2';
+      const r = await askAcct(this.env, 'chk', { tok: d.tok }).catch(() => null);
+      if (!r || !r.ok) { try { ws.send('{"t":"err","e":"auth"}'); ws.close(1000); } catch (e) {} return; }
+      for (const m in this.q) this.q[m] = this.q[m].filter(e => { if (e.n.toLowerCase() === r.prof.n.toLowerCase()) { try { e.ws.close(1000); } catch (x) {} return false; } return true; });
+      me = { ws, n: r.prof.n, m: mode === '1v1' ? r.prof.m1 : r.prof.m2, t0: Date.now(), mode };
+      this.q[mode].push(me); try { ws.send(JSON.stringify({ t: 'queued', n: this.q[mode].length })); } catch (e) {}
+      this.kick();
+    });
+    const gone = () => { if (me) this.q[me.mode] = this.q[me.mode].filter(e => e !== me); };
+    ws.addEventListener('close', gone); ws.addEventListener('error', gone);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  kick() { if (!this.timer) this.timer = setInterval(() => this.tick(), 1000); this.tick(); }
+  tick() {
+    const now = Date.now();
+    for (const mode of ['1v1', '2v2']) {
+      const need = mode === '1v1' ? 2 : 4;
+      for (let guard = 0; guard < 50 && this.q[mode].length; guard++) {
+        const Q = this.q[mode].sort((a, b) => a.t0 - b.t0);
+        const a = Q[0], wait = (now - a.t0) / 1000, range = 150 + wait * 25;
+        const near = Q.filter(e => Math.abs(e.m - a.m) <= range);
+        if (near.length >= need) { this.go(mode, near.slice(0, need)); continue; }
+        if (now - a.t0 >= SOLO_WAIT) { this.go(mode, mode === '1v1' ? [a] : near.slice(0, 3)); continue; }
+        break;
+      }
+    }
+    if (!this.q['1v1'].length && !this.q['2v2'].length && this.timer) { clearInterval(this.timer); this.timer = null; }
+  }
+  go(mode, group) {
+    const code = 'Q' + rcode(7);
+    for (const e of group) { this.q[mode] = this.q[mode].filter(x => x !== e); try { e.ws.send(JSON.stringify({ t: 'match', code, mode, n: group.length })); e.ws.close(1000); } catch (x) {} }
+  }
+}
+
+// ------------------------------------------------------------------ rooms + matches
+const TPS = 120 * 1.1;                 // physics steps per real second (STEP 1/120, game speed 1.1)
+const SNAP_EVERY = 4;                  // ~33 snapshots a second
+const NOSYNC = new Set(['ai', 'stats', 'inp', 'px', 'py', 'pth', 'fxA', 'fxB', 'fxC', 'bA', 'bLast', 'aimA', 'aimAng', 'me', 'name', 'pid', 'ex', 'ey', 'eth', 'cpu', 'team', 'touch', 'pvf', 'away']);
+const CPU_NAMES = ['Vex', 'Rook', 'Kestrel', 'Nova', 'Blitz', 'Torque', 'Apex', 'Drift', 'Jolt', 'Sable', 'Comet', 'Flint', 'Rally', 'Pike', 'Echo', 'Volt'];
+const ARENAS = ['stadium', 'starfall', 'wildwood'];
+const r3 = v => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v === undefined ? null : v;
+const unq = v => v / 64;
+const unpackInp = (n, inp) => { const bits = n & 7, r = n >> 3, qy = r % 129 - 64, qx = Math.floor(r / 129) - 64; inp.sx = qx / 64; inp.sy = qy / 64; inp.jump = !!(bits & 1); inp.boost = !!(bits & 2); inp.roll = !!(bits & 4); };
+const packInp = inp => ((Math.round(cl(inp.sx, -1, 1) * 64) + 64) * 129 + (Math.round(cl(inp.sy, -1, 1) * 64) + 64)) * 8 + (inp.jump ? 1 : 0) + (inp.boost ? 2 : 0) + (inp.roll ? 4 : 0);
+const NEUTRAL = packInp({ sx: 0, sy: 0 });
+const IDLE_LOBBY_MS = 5 * 60000, GRACE_MS = 20000;
+
+export class OdRoom {
+  constructor(state, env) { this.env = env; this.reset(); }
+  reset() {
+    if (this.loop) clearInterval(this.loop); if (this.qT) clearTimeout(this.qT); if (this.idleT) clearInterval(this.idleT); if (this.endT) clearTimeout(this.endT);
+    this.loop = this.qT = this.idleT = this.endT = null;
+    this.pl = new Map(); this.host = null; this.kind = null; this.mode = '1v1'; this.size = 1; this.arena = 'stadium'; this.diff = 'pro'; this.phase = 'lobby'; this.exp = 0;
+    this.W = null; this.fast = false; this.tk = 0; this.ev = []; this.KC = []; this.KB = []; this.kcs = new Set(); this.kbs = new Set(); this.kv = 0; this.lastAct = Date.now(); this.code = this.code || '';
+  }
+  async fetch(req) {
+    if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return new Response('websocket only', { status: 426 });
+    this.code = decodeURIComponent(new URL(req.url).pathname.split('/').pop() || '').toUpperCase().slice(0, 12);
+    const [client, ws] = Object.values(new WebSocketPair()); ws.accept();
+    let id = null, busy = false;
+    ws.addEventListener('message', async ev => {
+      let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
+      if (!d || typeof d !== 'object') return;
+      try {
+        if (id) return this.onMsg(id, d, ws);
+        if (busy || d.t !== 'hello') return; busy = true;
+        id = await this.hello(ws, d);
+      } catch (e) { console.log('od room error', e && e.stack); }
+    });
+    const gone = () => { if (id) this.lost(id, ws); };
+    ws.addEventListener('close', gone); ws.addEventListener('error', gone);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  send(ws, o) { try { ws && ws.send(typeof o === 'string' ? o : JSON.stringify(o)); } catch (e) {} }
+  all(o) { const s = JSON.stringify(o); for (const p of this.pl.values()) if (p.ws) this.send(p.ws, s); }
+  humans() { return [...this.pl.values()].filter(p => !p.cpu); }
+  count(t) { return [...this.pl.values()].filter(p => p.team === t).length; }
+  lobby() { return { t: 'lobby', code: this.code, host: this.host, kind: this.kind, mode: this.mode, size: this.size, arena: this.arena, diff: this.diff, phase: this.phase,
+    players: [...this.pl.values()].map(p => ({ id: p.id, n: p.n, team: p.team, cpu: !!p.cpu, m1: p.m1, m2: p.m2, g1: p.g1 | 0, g2: p.g2 | 0, away: !!p.away })) }; }
+  push() { this.all(this.lobby()); }
+  fail(ws, e) { this.send(ws, { t: 'err', e }); try { ws.close(1000); } catch (x) {} return null; }
+
+  async hello(ws, d) {
+    const r = await askAcct(this.env, 'chk', { tok: d.tok }).catch(() => null);
+    if (!r || !r.ok) return this.fail(ws, 'auth');
+    const prof = r.prof, id = prof.n.toLowerCase(), old = this.pl.get(id);
+    this.lastAct = Date.now();
+    if (old && !old.cpu) {   // same account again (Wi-Fi blip, reload, second tab): that connection takes the spot over
+      if (old.ws && old.ws !== ws) { this.send(old.ws, { t: 'err', e: 'moved' }); try { old.ws.close(1000); } catch (e) {} }
+      old.ws = ws; old.away = 0; this.send(ws, { t: 'welcome', id, code: this.code });
+      if (this.phase !== 'lobby' && this.W) this.sendStart(old); else this.push();
+      return id;
+    }
+    const empty = this.humans().length === 0;
+    if (empty) {
+      const code = this.code; this.reset(); this.code = code;
+      if (d.create) { this.kind = 'private'; this.mode = d.mode === '2v2' ? '2v2' : '1v1'; this.size = this.mode === '2v2' ? 2 : 1; if (ARENAS.includes(d.arena)) this.arena = d.arena; }
+      else if (d.q && this.code.startsWith('Q')) { this.kind = 'ranked'; this.mode = d.q === '1v1' ? '1v1' : '2v2'; this.size = this.mode === '2v2' ? 2 : 1; this.exp = cl(d.n | 0, 1, 4); this.arena = ARENAS[Math.floor(Math.random() * 3)];
+        this.qT = setTimeout(() => { this.qT = null; if (this.phase === 'lobby' && this.humans().length) this.startGame(); }, 8000); }
+      else return this.fail(ws, 'none');
+      if (!this.idleT) this.idleT = setInterval(() => this.idle(), 10000);
+    } else {
+      if (d.create) return this.fail(ws, 'taken');
+      if (this.kind === 'ranked' && !d.q) return this.fail(ws, 'none');
+      if (this.phase !== 'lobby') return this.fail(ws, 'started');
+      const cpu = [...this.pl.values()].find(p => p.cpu);
+      if (this.pl.size >= this.size * 2) { if (cpu && this.kind === 'private') this.pl.delete(cpu.id); else if (this.kind === 'private' && this.size < 2) { this.size = 2; this.mode = '2v2'; } else return this.fail(ws, 'full'); }
+    }
+    const team = this.count(0) <= this.count(1) ? 0 : 1;
+    if (this.env.DEV === '1' && d.fast) this.fast = true;   // local testing only: 6-second matches
+    const p = { id, n: prof.n, m1: prof.m1, m2: prof.m2, g1: prof.g1, g2: prof.g2, team, cpu: false, ws, away: 0, q: [] };
+    this.pl.set(id, p); if (!this.host || !this.pl.has(this.host)) this.host = id;
+    this.send(ws, { t: 'welcome', id, code: this.code });
+    this.push();
+    if (this.kind === 'ranked' && this.humans().length >= this.exp) this.startGame();
+    return id;
+  }
+  onMsg(id, d, ws) {
+    const p = this.pl.get(id); if (!p || p.ws !== ws) return;
+    p.seen = Date.now();
+    if (d.t === 'i') { if (Array.isArray(d.k)) for (const e of d.k.slice(0, 40)) if (Array.isArray(e) && Number.isFinite(e[0]) && Number.isFinite(e[1])) p.q.push([Math.min(e[0] | 0, this.tk + 600), e[1] & 0x3ffff]); if (p.q.length > 400) p.q.splice(0, p.q.length - 400); return; }
+    if (d.t === 'p') return this.send(ws, { t: 'P', ts: d.ts, k: this.tk });
+    this.lastAct = Date.now();
+    if (d.t === 'leave') { this.remove(id); try { ws.close(1000); } catch (e) {} return; }
+    if (this.phase !== 'lobby' || this.kind !== 'private') return;
+    if (d.t === 'team') { const t = 1 - p.team; if (this.count(t) < this.size) { p.team = t; this.push(); } return; }
+    if (id !== this.host) return;
+    switch (d.t) {
+      case 'arena': if (ARENAS.includes(d.a)) { this.arena = d.a; this.push(); } return;
+      case 'diff': if (['rookie', 'pro', 'allstar'].includes(d.d)) { this.diff = d.d; this.push(); } return;
+      case 'size': { const n = d.n === 2 ? 2 : 1; if (n === 1 && (this.count(0) > 1 || this.count(1) > 1)) { for (const c of [...this.pl.values()].filter(x => x.cpu)) this.pl.delete(c.id); if (this.count(0) > 1 || this.count(1) > 1) return; }
+        this.size = n; this.mode = n === 2 ? '2v2' : '1v1'; this.push(); } return;
+      case 'addcpu': { const t = d.team === 1 ? 1 : 0; if (this.count(t) < this.size) { this.addCpu(t); this.push(); } } return;
+      case 'kick': { const o = this.pl.get(String(d.id)); if (o && o.id !== this.host) { if (o.ws) { this.send(o.ws, { t: 'err', e: 'kicked' }); try { o.ws.close(1000); } catch (e) {} } this.pl.delete(o.id); this.push(); } } return;
+      case 'move': { const o = this.pl.get(String(d.id)); if (o) { const t = 1 - o.team; if (this.count(t) < this.size) { o.team = t; this.push(); } } } return;
+      case 'start': if (this.count(0) >= 1 && this.count(1) >= 1) this.startGame(); else this.send(ws, { t: 'note', m: 'Each team needs a player or a CPU' }); return;
+    }
+  }
+  addCpu(team, mmr) {
+    const used = new Set([...this.pl.values()].map(p => p.n)); const free = CPU_NAMES.filter(n => !used.has(n));
+    const n = free[Math.floor(Math.random() * free.length)] || 'CPU'; const id = 'cpu-' + n.toLowerCase() + rcode(3).toLowerCase();
+    this.pl.set(id, { id, n, team, cpu: true, m1: mmr || START_MMR, m2: mmr || START_MMR });
+  }
+  idle() {
+    const now = Date.now();
+    for (const p of this.humans()) if (p.ws && now - (p.seen || now) > 20000) { try { p.ws.close(4008, 'silent'); } catch (e) {} this.lost(p.id, p.ws); }
+    if (this.phase === 'lobby' && this.kind === 'private' && now - this.lastAct > IDLE_LOBBY_MS) { this.all({ t: 'err', e: 'idle' }); for (const p of this.humans()) try { p.ws && p.ws.close(1000); } catch (e) {} this.reset(); }
+  }
+  lost(id, ws) {
+    const p = this.pl.get(id); if (!p || p.ws !== ws) return;
+    p.ws = null; p.away = Date.now();
+    if (this.phase === 'lobby') { this.remove(id); return; }
+    setTimeout(() => { const q = this.pl.get(id); if (q && q.away && Date.now() - q.away >= GRACE_MS - 50 && !this.humans().some(h => h.ws)) this.reset(); }, GRACE_MS);
+  }
+  remove(id) {
+    const p = this.pl.get(id); if (!p) return;
+    if (this.phase === 'lobby') this.pl.delete(id); else { p.ws = null; p.away = p.away || Date.now(); p.left = true; }
+    if (this.host === id) { const h = this.humans().find(x => x.ws); this.host = h ? h.id : null; }
+    if (!this.humans().some(h => h.ws)) { this.reset(); return; }
+    this.push();
+  }
+
+  // ---------------------------------------------------------------- the match
+  startGame() {
+    if (this.phase !== 'lobby') return; if (this.qT) { clearTimeout(this.qT); this.qT = null; }
+    const hum = this.humans();
+    if (this.kind === 'ranked') {
+      const m = this.mode === '1v1' ? 'm1' : 'm2';
+      if (this.mode === '2v2') { const s = hum.sort((a, b) => b[m] - a[m]), pat = [0, 1, 1, 0]; s.forEach((p, i) => p.team = pat[i % 4]); }
+      else hum.forEach((p, i) => p.team = i % 2);
+      const avg = hum.reduce((s, p) => s + p[m], 0) / Math.max(1, hum.length);
+      for (const t of [0, 1]) while (this.count(t) < this.size) this.addCpu(t, Math.round(avg));
+      this.diff = avg < 650 ? 'rookie' : avg < 1250 ? 'pro' : 'allstar';
+    }
+    const W = makeOdSim('high'); this.W = W; W.setDiff(this.diff);
+    const order = [...this.pl.values()].sort((a, b) => a.team - b.team);
+    W.cars.length = 0;
+    for (const p of order) { const c = W.mkCar(p.team); c.pid = p.id; c.name = p.n; c.cpu = !!p.cpu; W.cars.push(c); p.ci = W.cars.length - 1; p.q = []; p.cur = NEUTRAL; }
+    W.S.score = [0, 0]; W.S.clock = this.fast ? 6 : W.MATCH; W.S.ot = false; W.S.t = 0; W.kickoff(); W.S.cd = 3.5;
+    this.tk = 0; this.ev = []; this.KC = []; this.KB = []; this.kcs = new Set(); this.kbs = new Set(); this.kv = 0; this.discover();
+    this.phase = 'game'; this.overAt = 0; this.result = null;
+    for (const p of this.humans()) this.sendStart(p);
+    this.last = Date.now(); this.acc = 0; this.sinceSnap = 0;
+    if (this.loop) clearInterval(this.loop); this.loop = setInterval(() => this.tick(), 1000 / 60);
+  }
+  sendStart(p) {
+    const W = this.W; if (!W || !p.ws) return;
+    this.send(p.ws, { t: 'start', kind: this.kind, mode: this.mode, arena: this.arena, me: p.ci, k: this.tk,
+      cars: W.cars.map(c => ({ n: c.name, team: c.team, cpu: c.cpu })), keys: { c: this.KC, b: this.KB, v: this.kv }, snap: this.snap() });
+  }
+  discover() {
+    const W = this.W; let ch = false;
+    const add = (o, list, set) => { for (const k in o) { if (NOSYNC.has(k) || set.has(k)) continue; const t = typeof o[k]; if (t === 'number' || t === 'boolean' || t === 'string') { set.add(k); list.push(k); ch = true; } } };
+    for (const c of W.cars) add(c, this.KC, this.kcs);
+    W.ball.touchI = W.cars.indexOf(W.ball.touch); add(W.ball, this.KB, this.kbs);
+    if (ch) this.kv++; return ch;
+  }
+  snap() {
+    const W = this.W, S = W.S; W.ball.touchI = W.cars.indexOf(W.ball.touch);
+    return { k: this.tk, ph: S.phase, cl: r3(S.clock), cd: r3(S.cd), sc: S.score, ot: S.ot, st: r3(S.t), kv: this.kv,
+      c: W.cars.map(c => [...this.KC.map(k => r3(c[k])), packInp(c.inp)]), b: this.KB.map(k => r3(W.ball[k])) };
+  }
+  tick() {
+    const W = this.W; if (!W) { clearInterval(this.loop); this.loop = null; return; }
+    const now = Date.now(); this.acc += Math.min(250, now - this.last) / 1000 * TPS; this.last = now;
+    let n = 0;
+    try { while (this.acc >= 1 && n < 40) { this.acc--; n++; this.stepOnce(); this.sinceSnap++; } } catch (e) { console.log('od sim error', e && e.stack); }
+    if (this.sinceSnap >= SNAP_EVERY) {
+      this.sinceSnap = 0; const ch = this.discover(); const s = this.snap(); s.t = 's';
+      if (ch || this.tk % 264 < SNAP_EVERY) s.keys = { c: this.KC, b: this.KB, v: this.kv };
+      if (this.ev.length) { s.ev = this.ev; this.ev = []; }
+      this.all(s);
+    }
+    if (this.overAt && now - this.overAt > 9000) this.afterGame();
+  }
+  stepOnce() {
+    const W = this.W, S = W.S, dt = W.STEP, cars = W.cars, ball = W.ball; this.tk++; S.t += dt;
+    for (const p of this.pl.values()) { if (p.cpu || p.ci === undefined) continue; const c = cars[p.ci];
+      while (p.q.length && p.q[0][0] <= this.tk) p.cur = p.q.shift()[1];
+      unpackInp(p.cur || NEUTRAL, c.inp); c.away = !!p.away; }
+    if (S.phase === 'count') { S.cd -= dt / W.GS; for (const c of cars) { c.boost = 100; } if (S.cd <= 0) { S.phase = 'play'; this.ev.push({ k: 'go' }); } return; }
+    if (S.phase === 'over') return;
+    if (S.phase === 'play') {
+      if (!S.ot) { S.clock = Math.max(0, S.clock - dt / W.GS);
+        if (S.clock === 0 && ball.y < W.BR + .3) { if (S.score[0] !== S.score[1]) return this.end(); S.ot = true; this.ev.push({ k: 'ot' }); W.kickoff(); W.S.cd = 3; return; } }
+      W.cpuPrep(); for (const c of cars) if (c.cpu || c.away) W.cpuInput(c, dt);
+      W.physStep(dt);
+      if (ball.live) { const gt = ball.x - W.BR > W.L ? 0 : ball.x + W.BR < -W.L ? 1 : -1; if (gt >= 0) this.goal(gt); }
+      return;
+    }
+    if (S.phase === 'goal') {
+      for (const c of cars) { c.inp.sx = c.inp.sy = 0; c.inp.jump = c.inp.boost = c.inp.roll = false; }
+      W.physStep(dt); S.goalT -= dt / W.GS;
+      if (S.goalT <= 0) { if (S.ot) return this.end(); if (S.clock <= 0) { if (S.score[0] === S.score[1]) { S.ot = true; this.ev.push({ k: 'ot' }); } else return this.end(); } W.kickoff(); S.cd = 3; }
+    }
+  }
+  goal(team) {
+    const W = this.W, S = W.S, b = W.ball; S.phase = 'goal'; S.goalT = 3.2; S.score[team]++; b.live = false;
+    const t = b.touch, tags = []; let by = null;
+    if (t && t.team === team) { by = t.name; if (b.touchAir) tags.push('AERIAL'); if (b.touchFlip) tags.push('FLIP SHOT'); } else if (t) { tags.push('OWN GOAL'); by = t.name; }
+    const sp = Math.hypot(b.vx, b.vy); if (sp > 28) tags.push(Math.round(sp * 4.6) + ' KPH'); if (S.ot) tags.unshift('GOLDEN GOAL');
+    this.ev.push({ k: 'goal', team, by, tags, x: r3(b.x), y: r3(b.y) });
+  }
+  async end() {
+    const W = this.W, S = W.S; S.phase = 'over'; const w = S.score[0] > S.score[1] ? 0 : 1; this.overAt = Date.now();
+    const e = { k: 'end', w, sc: S.score.slice(), ot: S.ot };
+    if (this.kind === 'ranked') {
+      const teams = [[], []]; for (const c of W.cars) { const p = this.pl.get(c.pid); teams[c.team].push(c.cpu ? { cpu: true, m: p ? p[this.mode === '1v1' ? 'm1' : 'm2'] : START_MMR } : { n: c.name }); }
+      try { const r = await askAcct(this.env, 'res', { mode: this.mode, teams, winner: w }); e.rr = r.rr || {}; } catch (x) { e.rr = {}; }
+    }
+    this.result = e; this.ev.push(e);
+  }
+  afterGame() {
+    this.overAt = 0; if (this.loop) clearInterval(this.loop); this.loop = null; this.W = null;
+    if (this.kind === 'ranked') { for (const p of this.humans()) if (p.ws) try { p.ws.close(1000); } catch (e) {} this.reset(); return; }
+    for (const p of [...this.pl.values()]) if (!p.cpu && (p.left || !p.ws)) this.pl.delete(p.id);
+    if (!this.humans().length) { this.reset(); return; }
+    if (!this.pl.has(this.host)) this.host = this.humans()[0].id;
+    this.phase = 'lobby'; this.lastAct = Date.now(); this.push();
+  }
+}
