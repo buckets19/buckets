@@ -20,8 +20,8 @@ const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods
 const ALLOWED = new Set(['https://bucketsonline.site', 'https://www.bucketsonline.site', 'https://buckets19.github.io']);
 const okOrigin = (req, env) => { const o = req.headers.get('Origin') || ''; return ALLOWED.has(o) || (env && env.DEV === '1' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)); };
 
-// 🚗 Overdrive (overdrive100.github.io) shares this server: its own accounts, ranked queues and server-run matches under /od/
-const OD_ALLOWED = new Set(['https://overdrive100.github.io']);
+// 🚗 Overdrive (overdrive100.app; server at api.overdrive100.app) shares this server: its own accounts, ranked queues and server-run matches under /od/
+const OD_ALLOWED = new Set(['https://overdrive100.app', 'https://www.overdrive100.app', 'https://overdrive100.github.io']);
 const odOrigin = (req, env) => { const o = req.headers.get('Origin') || ''; return OD_ALLOWED.has(o) || (env && env.DEV === '1' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)); };
 async function overdrive(req, env, url) {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
