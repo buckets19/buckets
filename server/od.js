@@ -22,7 +22,8 @@ const START_MMR = 140, PLACEMENT = 5, SCALE = 200, K_RANKED = 40, K_PLACE = 70;
 const upgrade = u => { if (u.v === 2) return false; for (const m of [1, 2]) u['m' + m] = Math.max(0, Math.round(START_MMR + (u['m' + m] - 500) * .3)); u.v = 2; return true; };
 const pub = (u, pos) => ({ n: u.n, m1: u.m1, m2: u.m2, g1: u.g1, g2: u.g2, w1: u.w1, w2: u.w2, bk: !!u.h, p1: pos ? pos['1'].get(u.n) || 0 : 0, p2: pos ? pos['2'].get(u.n) || 0 : 0 });
 // ranked vs CPU (played on the player's own device): the CPU level follows your rank
-const BOT_FOR = m => m < 160 ? 'rookie' : m < 330 ? 'pro' : m < 480 ? 'allstar' : 'elite';
+const BOT_FOR = m => m < 100 ? 'rookie' : m < 300 ? 'pro' : m < 500 ? 'allstar' : m < 680 ? 'elite' : 'elite+';
+const CPU_EDGE = 40;   // ranked vs CPU counts the CPU as a little weaker than you: about +15 a win, -25 a loss, so climbing takes winning ~62% of games
 const MATCH_REAL_S = 100;   // a full match takes ~2 minutes of real time; a win reported sooner than this is refused
 const cl = (v, a, b) => v < a ? a : v > b ? b : v;
 
@@ -83,7 +84,7 @@ export class OdAccounts {
     if (path === 'rstart') {
       const r = await this.user(b.tok); if (!r) return J({ error: 'auth' }); const u = r.u, m = b.mode === '1v1' ? 1 : 2;
       let pen = null; const old = await this.st.get('tk:' + r.k);
-      if (old && !old.done && now - old.t0 > 20000 && now - old.t0 < 6 * 3600e3) pen = this.apply(u, old.m, 0, old.bm);   // left the last ranked match early: it counts as a loss
+      if (old && !old.done && now - old.t0 > 20000 && now - old.t0 < 6 * 3600e3) pen = this.apply(u, old.m, 0, old.bm - CPU_EDGE);   // left the last ranked match early: it counts as a loss
       const tk = { id: hex(crypto.getRandomValues(new Uint8Array(8))), m, t0: now, bm: u['m' + m], done: false };
       await this.st.put('tk:' + r.k, tk); await this.st.put('u:' + r.k, u); if (pen) this.lb = null;
       return J({ ok: true, tid: tk.id, bot: BOT_FOR(u['m' + m]), pen, prof: pub(u) });
@@ -95,7 +96,7 @@ export class OdAccounts {
       if (won && secs < (this.env && this.env.DEV ? 3 : MATCH_REAL_S)) return J({ error: 'early' });
       if (!won && secs < 15) return J({ error: 'early' });
       tk.done = true; await this.st.put('tk:' + r.k, tk);
-      const rr = this.apply(u, tk.m, won ? 1 : 0, tk.bm); await this.st.put('u:' + r.k, u); this.lb = null;
+      const rr = this.apply(u, tk.m, won ? 1 : 0, tk.bm - CPU_EDGE); await this.st.put('u:' + r.k, u); this.lb = null;
       return J({ ok: true, rr, prof: pub(u, await this.pos()) });
     }
     if (path === 'logout') { if (typeof b.tok === 'string') await this.st.delete('t:' + await sha(b.tok)); return J({ ok: true }); }

@@ -79,7 +79,8 @@ function noise(d,v,fq,q){if(!AC)return;const n=AC.sampleRate*d|0,b=AC.createBuff
 const sfx={hit:p=>{tone(90+p*4,.18,'sine',.25+p*.012,45);noise(.08,.15+p*.01,1800,1)},jump:()=>tone(260,.12,'triangle',.08,420),flip:()=>noise(.16,.12,2600,1.5),
  bounce:p=>tone(140,.08,'sine',Math.min(.2,p*.015),90),land:()=>noise(.06,.08,500,1),goal:()=>{tone(60,1.2,'sawtooth',.35,30);noise(1.4,.5,500,.4);setTimeout(()=>{tone(523,.25,'triangle',.12);tone(659,.3,'triangle',.1);tone(784,.45,'triangle',.1)},150)},
  beep:h=>tone(h?880:440,.18,'square',.07),bump:()=>{tone(120,.12,'square',.12,70);noise(.1,.15,900,1)}};
-for(const k in sfx){const f=sfx[k];sfx[k]=(...a)=>{if(!RESIM)return f(...a)}}
+let MUTED=false,NOSHAKE=false;try{MUTED=localStorage.getItem('od_snd')==='0';NOSHAKE=localStorage.getItem('od_shk')==='0'}catch(e){}
+for(const k in sfx){const f=sfx[k];sfx[k]=(...a)=>{if(!RESIM&&!MUTED)return f(...a)}}
 
 // ================= car physics =================
 function carAxes(c){const cs=Math.cos(c.th),sn=Math.sin(c.th);return{X:{x:cs,y:sn},U:{x:-sn,y:cs},F:{x:cs*c.dir,y:sn*c.dir}}}
