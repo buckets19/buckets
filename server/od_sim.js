@@ -12,7 +12,7 @@ export function makeOdSim(layout){
 var RESIM=false;   // true while replaying ticks after a server snapshot (online): no sounds or effects
 const QS=new URLSearchParams(location.search),BOT=QS.has('bot');
 const LAYOUT=(()=>{try{const v=localStorage.getItem('od_layout');return v==='short'||v==='low'?'short':'high'}catch(e){return 'high'}})(),HIGH=LAYOUT==='high';   // default HIGHSTACK
-const L=HIGH?30:26,H=HIGH?22:20,RT=5.5,RB=HIGH?3.2:1.7,YB=HIGH?4.6:2.3,GH=HIGH?10.8:8,GD=3.8,BR=1.35;   // SHORTSTACK = compact field, goal mouth raised on a wall; HIGHSTACK = longer field, goal set higher still   // half length, height, top-corner radius, goal ramp radius, goal floor height, goal mouth height, goal depth, ball radius
+const L=HIGH?30:26,H=HIGH?27.5:20,RT=5.5,RB=HIGH?4:1.7,YB=HIGH?9:2.3,GH=HIGH?10.4:8,GD=3.8,BR=1.35;   // SHORTSTACK = compact field, goal mouth raised on a wall; HIGHSTACK = longer field, goal set higher still   // half length, height, top-corner radius, goal ramp radius, goal floor height, goal mouth height, goal depth, ball radius
 const GRAV=9.46,BGRAV=9.46;   // Rocket League's own numbers scaled to our ball (1 unit = 68.7uu): gravity 650uu/s²
 const CS=1.05,CH=1.2*CS,CV=0.5*CS;      // car half length / half height (wheels included); CS shrinks the car to Rocket League's car-to-ball size
 const MAXDRIVE=18.5,MAXBOOST=29,ACC=23.3,BRAKE=51,COAST=7.6,BOOSTACC=14.4,BOOSTAIR=16.8,BALLMAX=52;   // RL: 1410 / 2300 max speed, 1600 throttle, 3500 brake, 525 coast, 991.7 / 1058.3 boost
@@ -20,8 +20,8 @@ const JUMP=5.6,JUMPHOLD=13.5,DJ=4.6,FLIP=9.4,FLIPWIN=999,GS=1.04,FLD=.52;   // S
 const STEP=1/120, MATCH=120;
 const TC=['#2f8cff','#ff8a1f'],TC2=['#1550c8','#d4520e'],TCL=['#bfe0ff','#ffd9b0'];   // blue defends the left goal, orange the right
 // n = plays it imagines a second, err = how far off its aim is, react = seconds before it answers a touch, maxY = how high it will go for the ball, min = how good a play has to look
-const DIFF={rookie:{n:6,err:1.9,react:.6,maxY:4,maxT:1.3,boost:.2,flip:.2,min:10},pro:{n:8,err:1.6,react:.5,maxY:6,maxT:1.4,boost:.4,flip:.35,min:9},allstar:{n:22,err:.75,react:.27,maxY:14,maxT:1.8,boost:.85,flip:.7,min:5},
- elite:{n:100,err:.18,react:.1,maxY:23,maxT:3,boost:1,flip:1,min:0},'elite+':{n:180,err:.05,react:.04,maxY:24,maxT:3,boost:1,flip:1,min:0}};
+const DIFF={rookie:{n:6,err:1.9,react:.6,maxY:6,maxT:1.4,boost:.2,flip:.2,min:10},pro:{n:8,err:1.6,react:.5,maxY:9,maxT:1.5,boost:.5,flip:.35,min:9},allstar:{n:22,err:.75,react:.27,maxY:18,maxT:2,boost:.85,flip:.7,min:5},
+ elite:{n:100,err:.18,react:.1,maxY:26,maxT:3,boost:1,flip:1,min:0},'elite+':{n:180,err:.05,react:.04,maxY:26,maxT:3,boost:1,flip:1,min:0}};
 let diff='pro',D=DIFF.pro;
 const clamp=(v,a,b)=>v<a?a:v>b?b:v,hyp=Math.hypot,rnd=Math.random,sgn=v=>v<0?-1:1;
 const wrap=a=>{while(a>Math.PI)a-=2*Math.PI;while(a<-Math.PI)a+=2*Math.PI;return a};
@@ -441,7 +441,7 @@ const TUTS=[
  {t:'BOOST',c:'Hold BOOST to go fast',btn:'boost',ok:()=>TUT.bt>.8},
  {t:'AIR CONTROL',c:'In the air, your nose points where the stick points. Spin all the way round',stick:'spin',btn:'jump',ok:()=>TUT.rot>5.6},
  {t:'FLY',c:'Jump, point the stick up and hold BOOST',stick:'up',key:'W',btn:'boost',ok:m=>!m.ground&&m.y>8},
- {t:'SCORE',c:'The goal sits up on the wall: jump or flip to lift the ball into the orange goal',mark:'ball',set(){Object.assign(ball,{x:clamp(cars[0].x+9,-12,18),y:BR+.01,vx:0,vy:0,live:true,touch:null,shot:null})},goal:true},
+ {t:'SCORE',c:'Hit the ball up the orange ramp and into the goal',mark:'ball',ok:()=>TUT.t>45||(ball.x>L-5&&ball.y>YB),set(){Object.assign(ball,{x:clamp(cars[0].x+9,-12,18),y:BR+.01,vx:0,vy:0,live:true,touch:null,shot:null})},goal:true},
 ];
 const isTouch=()=>('ontouchstart' in window)||navigator.maxTouchPoints>0;
 function tutUI(){const el=document.getElementById('tut');if(!TUT.on){el.style.display='none';el.innerHTML='';return}el.style.display='block';
