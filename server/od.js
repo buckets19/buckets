@@ -3,8 +3,8 @@
 //   /od/mm      OdMatchmaker (one for everyone): ranked 1v1 / 2v2 queues; CPUs fill in when nobody's around
 //   /od/g/CODE  OdRoom (one per code): private lobbies and matches. The server runs the real game physics
 //               (od_sim.js is built from overdrive/index.html); phones send stick input, get world snapshots.
-import { makeOdSim } from './od_sim.js';
-import { RAR, ITEMS, IT, DEF_LO, CRATES, CRATE_PRICE, PACKS, dayNo, shopFor, shopPrice, packPrice, rollCrate, cleanLo, COIN } from './od_items.js';
+import { makeOdSim, OD_GS } from './od_sim.js';
+import { RAR, ITEMS, IT, DEF_LO, CRATES, CRATE_PRICE, PACKS, dayNo, shopFor, shopPrice, packPrice, rollCrate, cleanLo, COIN, shopIds, cratePrice } from './od_items.js';
 const rnd01 = () => crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296;
 // a CPU's look: picked from the catalog by its name, so the same CPU always looks the same
 const cpuLo = name => { let h = 7; for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; const o = {}; for (const k in DEF_LO) { const opts = ITEMS.filter(i => i.t === k); o[k] = opts[(h = (h * 1103515245 + 12345) >>> 0) % opts.length].id; } return o; };
@@ -40,7 +40,7 @@ export class OdAccounts {
   // wallet + garage, stored apart from the profile so the leaderboard scan stays small
   async inv(k) { let v = await this.st.get('iv:' + k); if (!v) v = { c: COIN.start, own: [], lo: { ...DEF_LO }, dd: 0, ed: 0, en: 0 }; return v; }
   earn(v, amt) { const d = dayNo(); if (v.ed !== d) { v.ed = d; v.en = 0; } const a = Math.max(0, Math.min(amt, COIN.cap - v.en)); v.en += a; v.c += a; return a; }
-  invOut(v, extra) { const sh = shopFor(dayNo()); return { ok: true, coins: v.c, own: v.own, lo: cleanLo(v.lo, v.own), shop: { ...sh, prices: Object.fromEntries([sh.feat, ...sh.daily].map(i => [i, shopPrice(sh, i)])), packPrices: Object.fromEntries(sh.packs.map(p => [p, packPrice(p, v.own)])), crate: CRATE_PRICE }, next: (dayNo() + 1) * 864e5 - Date.now(), earnedToday: v.ed === dayNo() ? v.en : 0, cap: COIN.cap, ...extra }; }
+  invOut(v, extra) { const sh = shopFor(dayNo()); return { ok: true, coins: v.c, own: v.own, lo: cleanLo(v.lo, v.own), shop: { ...sh, prices: Object.fromEntries(shopIds(sh).map(i => [i, shopPrice(sh, i)])), packPrices: Object.fromEntries(sh.packs.map(p => [p, packPrice(p, v.own)])), crate: CRATE_PRICE, cratePrices: Object.fromEntries(sh.crates.map(c => [c, cratePrice(c)])) }, next: (dayNo() + 1) * 864e5 - Date.now(), earnedToday: v.ed === dayNo() ? v.en : 0, cap: COIN.cap, ...extra }; }
   async issue(k) { const tok = hex(crypto.getRandomValues(new Uint8Array(24))); await this.st.put('t:' + await sha(tok), k); return tok; }
   // the top 100 of each mode, refreshed at most once a minute; also gives "#3 in the world" for anyone in it
   async pos() {
@@ -97,12 +97,12 @@ export class OdAccounts {
         const h = hex(await crypto.subtle.digest('SHA-256', enc('odcode|' + code))), amt = CODES[h]; if (!amt) return J({ error: 'code' });
         v.rd = v.rd || []; if (v.rd.includes(h)) return J({ error: 'used' }); v.rd.push(h); v.c += amt; await save(); return J(this.invOut(v, { redeemed: amt })); }
       if (path === 'equip') { v.lo = cleanLo(b.lo, v.own); await save(); return J({ ok: true, lo: v.lo }); }
-      if (path === 'buy') { const id = String(b.id || ''); if (![sh.feat, ...sh.daily].includes(id)) return J({ error: 'gone' }); if (v.own.includes(id) || IT[id].def) return J({ error: 'owned' });
+      if (path === 'buy') { const id = String(b.id || ''); if (!shopIds(sh).includes(id)) return J({ error: 'gone' }); if (v.own.includes(id) || IT[id].def) return J({ error: 'owned' });
         const p = shopPrice(sh, id); if (v.c < p) return J({ error: 'coins' }); v.c -= p; v.own.push(id); await save(); return J(this.invOut(v, { got: [id] })); }
       if (path === 'pack') { const id = String(b.id || ''), pk = PACKS.find(x => x.id === id); if (!pk || !sh.packs.includes(id)) return J({ error: 'gone' }); const p = packPrice(id, v.own), add = pk.items.filter(i => !v.own.includes(i));
         if (!add.length) return J({ error: 'owned' }); if (v.c < p) return J({ error: 'coins' }); v.c -= p; v.own.push(...add); await save(); return J(this.invOut(v, { got: add })); }
-      if (path === 'crate') { const id = String(b.id || ''); if (!sh.crates.includes(id)) return J({ error: 'gone' }); if (v.c < CRATE_PRICE) return J({ error: 'coins' });
-        v.c -= CRATE_PRICE; const got = rollCrate(id, rnd01(), rnd01()), dup = v.own.includes(got), refund = dup ? RAR[IT[got].r].dup : 0; if (dup) v.c += refund; else v.own.push(got); await save(); return J(this.invOut(v, { got: [got], dup, refund })); }
+      if (path === 'crate') { const id = String(b.id || ''); if (!sh.crates.includes(id)) return J({ error: 'gone' }); if (v.c < cratePrice(id)) return J({ error: 'coins' });
+        v.c -= cratePrice(id); const got = rollCrate(id, rnd01(), rnd01()), dup = v.own.includes(got), refund = dup ? RAR[IT[got].r].dup : 0; if (dup) v.c += refund; else v.own.push(got); await save(); return J(this.invOut(v, { got: [got], dup, refund })); }
       if (path === 'cstart') { const tk = { id: hex(crypto.getRandomValues(new Uint8Array(8))), t0: now, done: false }; await this.st.put('ck:' + r.k, tk); return J({ ok: true, tid: tk.id }); }
       if (path === 'cfin') { const tk = await this.st.get('ck:' + r.k); if (!tk || tk.id !== b.tid || tk.done) return J({ error: 'ticket' }); const won = b.won === true, secs = (now - tk.t0) / 1000;
         if (secs < (this.env && this.env.DEV ? 3 : won ? MATCH_REAL_S : 40)) return J({ error: 'early' }); tk.done = true; await this.st.put('ck:' + r.k, tk);
@@ -157,13 +157,13 @@ const askAcct = (env, path, body) => acct(env).fetch('https://od/' + path, { met
 const CPU_FILL_MS = 0;   // 0 = ranked is real players only. Set to e.g. 30000 to let CPUs fill a match after 30s with nobody around
 export class OdMatchmaker {
   // q entries: { mem: [players], m: average rating, t0, mode }   players: { ws, n, m1, m2, dev, party }
-  constructor(state, env) { this.env = env; this.q = { '1v1': [], '2v2': [] }; this.parties = new Map(); this.timer = null; }
+  constructor(state, env) { this.env = env; this.q = { '1v1': [], '2v2': [] }; this.parties = new Map(); this.pls = new Map(); this.timer = null; }
   send(p, o) { try { p.ws.send(JSON.stringify(o)); } catch (e) {} }
-  partyMsg(pt) { const s = { t: 'party', code: pt.code, lead: pt.lead.n, mem: pt.mem.map(x => ({ n: x.n, m2: x.m2 })), q: !!pt.q }; for (const x of pt.mem) this.send(x, s); }
+  partyMsg(pt) { const s = { t: 'party', code: pt.code, lead: pt.lead.n, mem: pt.mem.map(x => ({ n: x.n, m2: x.m2, g2: x.g2 | 0, lo: x.lo })), q: !!pt.q }; for (const x of pt.mem) this.send(x, s); }
   leaveParty(me, why) { const pt = me.party && this.parties.get(me.party); me.party = null; if (!pt) return;
     if (pt.q) this.unqueue(pt.q);
     pt.mem = pt.mem.filter(x => x !== me);
-    if (!pt.mem.length || pt.lead === me) { for (const x of pt.mem) { x.party = null; this.send(x, { t: 'party', code: null, why: why || 'left' }); } this.parties.delete(pt.code); }
+    if (!pt.mem.length || pt.lead === me) { for (const x of pt.mem) { x.party = null; this.send(x, { t: 'party', code: null, why: why || 'left' }); if (x.lost && !x.entry) this.pls.delete(x.nk); } this.parties.delete(pt.code); }
     else this.partyMsg(pt); }
   unqueue(e) { this.q[e.mode] = this.q[e.mode].filter(x => x !== e); const pt = e.mem[0].party && this.parties.get(e.mem[0].party); if (pt && pt.q === e) pt.q = null; for (const x of e.mem) { x.entry = null; this.send(x, { t: 'unq' }); } if (pt) this.partyMsg(pt); }
   async fetch(req) {
@@ -173,15 +173,19 @@ export class OdMatchmaker {
     const auth = async d => { if (me) return me; if (authing) return authing; authing = (async () => {
       const r = await askAcct(this.env, 'chk', { tok: d.tok }).catch(() => null);
       if (!r || !r.ok) { try { ws.send('{"t":"err","e":"auth"}'); ws.close(1000); } catch (e) {} return null; }
-      const nk = r.prof.n.toLowerCase();   // the same account elsewhere: that connection goes
-      for (const m in this.q) for (const e of [...this.q[m]]) if (e.mem.some(x => x.n.toLowerCase() === nk)) this.unqueue(e);
-      for (const pt of [...this.parties.values()]) for (const x of [...pt.mem]) if (x.n.toLowerCase() === nk) { this.leaveParty(x, 'moved'); try { x.ws.close(1000); } catch (e) {} }
-      me = { ws, n: r.prof.n, m1: r.prof.m1, m2: r.prof.m2, dev: String(d.dev || '').slice(0, 40) || String(Math.random()), party: null, entry: null };
+      const nk = r.prof.n.toLowerCase(), dev = String(d.dev || '').slice(0, 40) || String(Math.random()), x = this.pls.get(nk);
+      if (x && (x.lost || x.dev === dev)) {   // the same player dialing back in after a dropped connection: they keep their place in line and their party
+        const old = x.ws; x.ws = ws; x.lost = 0; clearTimeout(x.lt); x.m1 = r.prof.m1; x.m2 = r.prof.m2; x.g2 = r.prof.g2; x.lo = r.lo; me = x; if (old !== ws) try { old.close(1000); } catch (e) {}
+        const pt = x.party && this.parties.get(x.party); if (pt) this.partyMsg(pt); if (x.entry) this.send(x, { t: 'inq', mode: x.entry.mode });
+        return me; }
+      if (x) { if (x.entry) this.unqueue(x.entry); this.leaveParty(x, 'moved'); try { x.ws.close(1000); } catch (e) {} }   // the same account on another device: that connection goes
+      me = { ws, nk, n: r.prof.n, m1: r.prof.m1, m2: r.prof.m2, g2: r.prof.g2, lo: r.lo, dev, party: null, entry: null, lost: 0 }; this.pls.set(nk, me);
       return me; })(); return authing; };
     ws.addEventListener('message', async ev => {
       let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
       if (!d || typeof d.t !== 'string') return;
       const p = await auth(d); if (!p) return;
+      if (d.t === 'hb') { if (d.pt && !p.party) this.send(p, { t: 'party', code: null, why: 'left' }); this.send(p, { t: 'hb' }); return; }
       if (d.t === 'pcreate') { if (p.entry) this.unqueue(p.entry); this.leaveParty(p); let code; do code = 'P' + rcode(4); while (this.parties.has(code));
         const pt = { code, lead: p, mem: [p], q: null }; this.parties.set(code, pt); p.party = code; this.partyMsg(pt); return; }
       if (d.t === 'pjoin') { const code = String(d.code || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), pt = this.parties.get(code.startsWith('P') ? code : 'P' + code);
@@ -192,16 +196,17 @@ export class OdMatchmaker {
       if (d.t === 'unq') { if (p.entry) this.unqueue(p.entry); return; }
       if (d.t === 'q') {
         const mode = d.mode === '1v1' ? '1v1' : '2v2', pt = p.party && this.parties.get(p.party);
-        if (p.entry) return;
+        if (p.entry) { if (p.entry.mode === mode || p.party) return this.send(p, { t: 'inq', mode: p.entry.mode }); this.unqueue(p.entry); }
         if (pt) { if (pt.lead !== p) return this.send(p, { t: 'perr', e: 'lead' }); if (pt.mem.length > 1 && mode === '1v1') return this.send(p, { t: 'perr', e: 'size' }); }
         const mem = pt ? pt.mem : [p], key = mode === '1v1' ? 'm1' : 'm2';
-        const e = { mem, m: mem.reduce((s, x) => s + x[key], 0) / mem.length, t0: Date.now(), mode };
+        const e = { mem, m: mem.reduce((s, x) => s + x[key], 0) / mem.length, t0: Date.now() - Math.max(0, Math.min(300, +d.w || 0)) * 1000, mode };
         for (const x of mem) { x.entry = e; this.send(x, { t: 'inq', mode }); }
         this.q[mode].push(e); if (pt) { pt.q = e; this.partyMsg(pt); }
         this.told = 0; this.kick();
       }
     });
-    const gone = () => { if (!me) return; if (me.entry) this.unqueue(me.entry); this.leaveParty(me, 'left'); };
+    const gone = () => { const x = me; if (!x || x.ws !== ws || x.lost) return; if (!x.entry && !x.party) { if (this.pls.get(x.nk) === x) this.pls.delete(x.nk); return; }
+      x.lost = Date.now(); x.lt = setTimeout(() => { if (!x.lost) return; if (x.entry) this.unqueue(x.entry); this.leaveParty(x, 'left'); if (this.pls.get(x.nk) === x) this.pls.delete(x.nk); }, 25000); };   // give a dropped connection 25 seconds to come back
     ws.addEventListener('close', gone); ws.addEventListener('error', gone);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -212,12 +217,13 @@ export class OdMatchmaker {
     for (const mode of ['1v1', '2v2']) {
       const need = mode === '1v1' ? 2 : 4;
       for (let guard = 0; guard < 50 && this.q[mode].length; guard++) {
-        const Q = this.q[mode].sort((a, b) => a.t0 - b.t0), a = Q[0], wait = (now - a.t0) / 1000, range = 40 + wait * 8;
+        const Q = this.q[mode].filter(e => !e.mem.some(x => x.lost)).sort((a, b) => a.t0 - b.t0); if (!Q.length) break; const a = Q[0], wait = (now - a.t0) / 1000, range = 60 + wait * 12;
         const devs = new Set(a.mem.map(x => x.dev)), pick = [a]; let n = a.mem.length;
         for (const e of Q) { if (e === a || n >= need) continue; if (n + e.mem.length > need) continue; if (Math.abs(e.m - a.m) > range) continue; if (e.mem.some(x => devs.has(x.dev))) continue;
           if (need === 4 && e.mem.length === 1 && n === 2 && a.mem.length === 1 && pick.length === 2 && pick[1].mem.length === 1) { /* two solos so far: fine */ }
           pick.push(e); n += e.mem.length; e.mem.forEach(x => devs.add(x.dev)); }
         if (n === need) { this.go(mode, pick); continue; }
+        if (need === 2) { let hit = null; for (let i = 1; i < Q.length && !hit; i++) for (let k = i + 1; k < Q.length; k++) { const A = Q[i], B = Q[k]; if (Math.abs(A.m - B.m) <= 40 + (now - A.t0) / 1000 * 8 && A.mem[0].dev !== B.mem[0].dev) { hit = [A, B]; break; } } if (hit) { this.go(mode, hit); continue; } }
         break;
       }
     }
@@ -237,7 +243,7 @@ export class OdMatchmaker {
 }
 
 // ------------------------------------------------------------------ rooms + matches
-const TPS = 120 * 1.1;                 // physics steps per real second (STEP 1/120, game speed 1.1)
+const TPS = 120 * OD_GS;               // physics steps per real second (STEP 1/120 x the game's speed)
 const SNAP_EVERY = 4;                  // ~33 snapshots a second
 const NOSYNC = new Set(['lo', 'ai', 'stats', 'inp', 'px', 'py', 'pth', 'fxA', 'fxB', 'fxC', 'bA', 'bLast', 'aimA', 'aimAng', 'me', 'name', 'pid', 'ex', 'ey', 'eth', 'cpu', 'team', 'touch', 'pvf', 'away']);
 const CPU_NAMES = ['Vex', 'Rook', 'Kestrel', 'Nova', 'Blitz', 'Torque', 'Apex', 'Drift', 'Jolt', 'Sable', 'Comet', 'Flint', 'Rally', 'Pike', 'Echo', 'Volt'];
@@ -280,7 +286,7 @@ export class OdRoom {
   humans() { return [...this.pl.values()].filter(p => !p.cpu); }
   count(t) { return [...this.pl.values()].filter(p => p.team === t).length; }
   lobby() { return { t: 'lobby', code: this.code, host: this.host, kind: this.kind, mode: this.mode, size: this.size, arena: this.arena, diff: this.diff, phase: this.phase,
-    players: [...this.pl.values()].map(p => ({ id: p.id, n: p.n, team: p.team, cpu: !!p.cpu, m1: p.m1, m2: p.m2, g1: p.g1 | 0, g2: p.g2 | 0, away: !!p.away })) }; }
+    players: [...this.pl.values()].map(p => ({ id: p.id, n: p.n, team: p.team, cpu: !!p.cpu, m1: p.m1, m2: p.m2, g1: p.g1 | 0, g2: p.g2 | 0, away: !!p.away, lo: p.cpu ? cpuLo(p.n) : p.lo })) }; }
   push() { this.all(this.lobby()); }
   fail(ws, e) { this.send(ws, { t: 'err', e }); try { ws.close(1000); } catch (x) {} return null; }
 
@@ -300,7 +306,7 @@ export class OdRoom {
       const code = this.code; this.reset(); this.code = code;
       if (d.create) { this.kind = 'private'; this.mode = d.mode === '2v2' ? '2v2' : '1v1'; this.size = this.mode === '2v2' ? 2 : 1; if (ARENAS.includes(d.arena)) this.arena = d.arena; }
       else if (d.q && this.code.startsWith('Q')) { this.kind = 'ranked'; this.mode = d.q === '1v1' ? '1v1' : '2v2'; this.size = this.mode === '2v2' ? 2 : 1; this.exp = cl(d.n | 0, 1, 4); this.arena = ARENAS[Math.floor(Math.random() * 3)];
-        this.qT = setTimeout(() => { this.qT = null; if (this.phase === 'lobby' && this.humans().length) this.startGame(); }, 8000); }
+        this.qT = setTimeout(() => { this.qT = null; if (this.phase === 'lobby' && this.humans().length) this.startGame(); }, 12000); }
       else return this.fail(ws, 'none');
       if (!this.idleT) this.idleT = setInterval(() => this.idle(), 10000);
     } else {
@@ -377,7 +383,7 @@ export class OdRoom {
       else hum.forEach((p, i) => p.team = i % 2);
       const avg = hum.reduce((s, p) => s + p[m], 0) / Math.max(1, hum.length);
       for (const t of [0, 1]) while (this.count(t) < this.size) this.addCpu(t, Math.round(avg));
-      this.diff = avg < 200 ? 'rookie' : avg < 380 ? 'pro' : avg < 520 ? 'allstar' : 'elite';
+      this.diff = avg < 200 ? "rookie" : avg < 380 ? "pro" : avg < 560 ? "allstar" : avg < 740 ? "elite" : "elite+";
     }
     const W = makeOdSim('high'); this.W = W; W.setDiff(this.diff);
     const order = [...this.pl.values()].sort((a, b) => a.team - b.team);
