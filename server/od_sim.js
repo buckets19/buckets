@@ -116,7 +116,7 @@ function carStep(c,dt){
   vf+=(-GRAV*F.y)*dt;
   const grip=c.ny<.5?.3:1;   // past the ramp (walls, ceiling) the wheels alone barely push you: you need boost to climb
   if(thr>.05){if(vf<0)vf+=BRAKE*thr*dt;else if(vf<MAXDRIVE)vf=Math.min(MAXDRIVE,vf+ACC*grip*Math.max(.02,1-.9*vf/20.4)*thr*dt)}   // RL throttle curve: strongest from a standstill, fading out near top speed
-  else if(thr<-.05){c.dir*=-1;vf=-vf;c.turnT=.12;({X,U,F}=carAxes(c));if(vf<0)vf+=BRAKE*1.6*dt}   // instant turn-around like Sideswipe: the nose snaps round and the car brakes hard into the new direction
+  else if(thr<-.05){c.dir*=-1;vf=-vf;c.turnT=.12;c.lastThr=1;({X,U,F}=carAxes(c));if(vf<0)vf+=BRAKE*1.6*dt}   // instant turn-around like Sideswipe: the nose snaps round and the car brakes hard into the new direction
   else vf-=sgn(vf)*Math.min(Math.abs(vf),COAST*dt);
   if(c.boosting&&c.stand>.3){const sp=standPose(c);c.x=sp.x;c.y=sp.y;c.th=sp.th;c.stand=0;c.hop=0;c.hopV=0;c.ground=false;c.jumped=false;c.canFlip=true;c.jt=0;c.holdT=1;c.w=0;const F2=carAxes(c).F;c.vx+=F2.x*5;c.vy=Math.max(0,c.vy)+F2.y*5+2;c.liftT=.3;c.y+=.12;return}   // stick up + boost, stopped or driving: the nose lifts and you take off along it without jumping
   if(c.stand>.3)vf-=sgn(vf)*Math.min(Math.abs(vf),3.5*dt);   // nose up while moving: you drag along on the back of the car
@@ -284,7 +284,10 @@ function afterGoal(){if(S.free){freeBall();S.phase='play';return}if(S.ot){endMat
 function endMatch(ff){S.phase='over';const w=ff?1:S.score[0]>S.score[1]?0:1;if(typeof offlineOver==='function')offlineOver(w,ff)}
 
 // ================= CPU =================
-function cpuInput(c,dt){
+function cpuInput(c,dt){cpuDrive(c,dt);const ai=c.ai,inp=c.inp;
+ // no twitching: on the ground a turn-around snaps the car round instantly, so after one the CPU waits a moment before it may turn again
+ if(c.ground&&Math.abs(inp.sx)>.28&&sgn(inp.sx)!==c.dir){if(ai.t-(ai.turnAt??-9)<.45){inp.sx=0;inp.boost=false}else ai.turnAt=ai.t}}
+function cpuDrive(c,dt){
  const ai=c.ai,inp=c.inp;ai.t+=dt;
  const A=c.team===0?1:-1,myGoal=-A*L;
  inp.sx=0;inp.sy=0;inp.boost=false;
@@ -320,7 +323,7 @@ function cpuInput(c,dt){
  }
  inp.jump=false;
  // stuck on walls/ceiling -> jump off
- if(c.ny<.6){const cx=-sgn(c.x)||1;ai.wallS=(ai.wallS||0)+dt;if(c.ny<.45){if(ai.wallS>.35||hyp(c.vx,c.vy)<5){inp.sx=c.nx;inp.sy=c.ny;ai.wallBan=ai.t+1.2}}else{inp.sx=cx;inp.sy=-.3}   // on a wall or the ceiling: let go of it; high on a ramp: drive back down to the floor
+ if(c.ny<.6){const cx=-sgn(c.x)||1;ai.wallS=(ai.wallS||0)+dt;if(c.ny<.45){if(ai.wallS>.35||hyp(c.vx,c.vy)<5){inp.sx=c.nx;inp.sy=c.ny;ai.wallBan=ai.t+1.2}}else{inp.sx=cx;inp.sy=-.3;ai.wallBan=ai.t+1.2}   // on a wall or the ceiling: let go of it; high on a ramp: drive back down to the floor
   if(ai.wallS>1.2&&ai.t-(ai.wallT||0)>1){inp.jump=true;ai.wallT=ai.t;ai.mode='';ai.jt=0;ai.wallS=0}return}
  ai.wallS=0;
  // ---- choose what to do ----
