@@ -86,7 +86,7 @@ function carAxes(c){const cs=Math.cos(c.th),sn=Math.sin(c.th);return{X:{x:cs,y:s
 const PTS=[[CH,CV],[-CH,CV],[CH,-CV],[-CH,-CV],[0,-CV],[0,CV],[CH,0],[-CH,0]];
 function carStep(c,dt){
  const inp=c.inp,jp=inp.jump&&!c.prevJump;c.prevJump=inp.jump;
- c.hitCd=Math.max(0,c.hitCd-dt);c.rollT=Math.max(0,(c.rollT||0)-dt);c.tipT=Math.max(0,(c.tipT||0)-dt);c.touchT=Math.max(0,(c.touchT||0)-dt);c.jbuf=Math.max(0,(c.jbuf||0)-dt);if(jp&&!c.ground&&!(c.canFlip&&c.jt<FLIPWIN))c.jbuf=.15;c.over=Math.max(0,(c.over||0)-dt*7);c.liftT=Math.max(0,(c.liftT||0)-dt);c.turnT=Math.max(0,c.turnT-dt);c.bumpT=Math.max(0,(c.bumpT||0)-dt);c.djT=Math.max(0,(c.djT||0)-dt);
+ c.hitCd=Math.max(0,c.hitCd-dt);c.rollT=Math.max(0,(c.rollT||0)-dt);c.tipT=Math.max(0,(c.tipT||0)-dt);c.touchT=Math.max(0,(c.touchT||0)-dt);c.jbuf=Math.max(0,(c.jbuf||0)-dt);if(jp&&!c.ground&&!(c.canFlip&&c.jt<FLIPWIN))c.jbuf=.15;c.over=Math.max(0,(c.over||0)-dt*7);c.liftT=Math.max(0,(c.liftT||0)-dt);c.turnT=Math.max(0,c.turnT-dt);c.bumpT=Math.max(0,(c.bumpT||0)-dt);c.djT=Math.max(0,(c.djT||0)-dt);c.slipT=Math.max(0,(c.slipT||0)-dt);
  if(c.boost<=0)c.bEmpty=true;if(c.bEmpty&&(!inp.boost||c.boost>=25))c.bEmpty=false;   // ran dry: boost stays off until you let go of it (or it's refilled a fair bit) - no endless sputtering at 0
  c.boosting=inp.boost&&c.boost>0&&!c.bEmpty&&S.phase==='play';
  if(c.boosting)c.boost=Math.max(0,c.boost-34*dt);else if(c.ground&&!(c.bEmpty&&inp.boost))c.boost=Math.min(100,c.boost+30*dt);   // boost only refills while your wheels are on a surface (or the ball)
@@ -132,7 +132,7 @@ function carStep(c,dt){
   const turn=Math.acos(clamp(n2.x*c.nx+n2.y*c.ny,-1,1)),edge=gap>.005&&turn>.03&&((n2.x-c.nx)*c.vx+(n2.y-c.ny)*c.vy)>0&&Math.abs(vf)*turn/dt>sticky*1.5;   // only a surface that drops away (a lip) can throw you off; a curve bending up into a ramp never does   // a convex edge (the goal's lip, the crossbar): at speed the surface drops away and you fly off it instead of wrapping round
   c.slowT=n2.y<.3&&Math.abs(vf)<3.5?(c.slowT||0)+dt:0;   // too slow on a wall or the ceiling: your grip goes and you drop off
   if(gap>.45||gn>sticky||edge||c.slowT>.3){c.ground=false;c.jumped=false;c.canFlip=true;c.jt=0;c.holdT=1;const slow=c.slowT>.3||gn>sticky;c.liftT=.15;c.slowT=0;
-   if(slow){c.vx+=n2.x*1.5;c.vy+=n2.y*1.5}
+   if(slow){c.vx+=n2.x*1.5;c.vy+=n2.y*1.5;c.slipT=.6}   // slid off a wall: it can't grab you again straight away (no flickering on and off it)
    else{const sg=sgn(c.vx*F.x+c.vy*F.y)||1,nb=normal(c.x-F.x*sg*1.1,c.y-F.y*sg*1.1),bx=nb.x,by=nb.y,vo=c.vx*bx+c.vy*by;   // the surface just behind you is the one you're leaving: keep its angle exactly
     if(vo<0){c.vx-=bx*vo;c.vy-=by*vo}{const pk=Math.min(3.2,.22*Math.abs(vf));c.vx-=bx*pk;c.vy-=by*pk}c.th=Math.atan2(by,bx)-Math.PI/2;c.w=0;c.x+=bx*.07;c.y+=by*.07}}   // off an edge: the stick you were driving with doesn't twist the car straight away, so you sail past the goal mouth and catch the wall above
   else{c.x-=n2.x*gap;c.y-=n2.y*gap}
@@ -164,12 +164,14 @@ function carStep(c,dt){
  for(const [lx,ly] of PTS){const wx=c.x+lx*X.x+ly*U.x,wy=c.y+lx*X.y+ly*U.y,d=sd(wx,wy);if(d>best){best=d;bx=wx;by=wy}}
  if(best>-.01){
   const n=normal(bx,by),nx=n.x,ny=n.y,pen=best+.01;c.x+=nx*pen;c.y+=ny*pen;
-  const vn=c.vx*nx+c.vy*ny,up=U.x*nx+U.y*ny,wheels=up>.55&&c.flipT<=0&&!(c.liftT>0)&&vn<2.5;   // moving away fast (a jump scraping a bumper on takeoff) isn't a landing
+  const vn=c.vx*nx+c.vy*ny,up=U.x*nx+U.y*ny,wheels=up>.55&&c.flipT<=0&&!(c.liftT>0)&&vn<2.5&&!(c.slipT>0&&ny<.5);   // moving away fast (a jump scraping a bumper on takeoff) isn't a landing
   if(vn<0){const e=wheels?1:1.12;c.vx-=nx*vn*e;c.vy-=ny*vn*e;if(!wheels){c.vx*=.985;c.vy*=.985}}   // wheels-side hits: suspension soaks it up, no bounce
   c.contactT+=dt;c.touchT=.06;
   {const {F:F4}=carAxes(c),fn=F4.x*nx+F4.y*ny;if(!wheels&&ny>.75&&fn>.55&&c.flipT<=0&&c.rollT<=0&&up>-.35&&!(c.liftT>0)&&!(c.tipT>0)&&vn<.5){   // came down tail-first: you're standing on your back wheels (a wheelie), not balancing on the bumper
    const X4=carAxes(c).X,U4=carAxes(c).U,wx=c.x+X4.x*(-c.dir*CH*.72)+U4.x*(-CV*.8),wy=c.y+X4.y*(-c.dir*CH*.72)+U4.y*(-CV*.8),tth=Math.atan2(ny,nx)-Math.PI/2,Xs={x:Math.cos(tth),y:Math.sin(tth)},Us={x:-Xs.y,y:Xs.x},a=Math.atan2(fn,F4.x*Xs.x*c.dir+F4.y*Xs.y*c.dir);
-   c.th=tth;c.x=wx-Xs.x*(-c.dir*CH*.72)-Us.x*(-CV*.8);c.y=wy-Xs.y*(-c.dir*CH*.72)-Us.y*(-CV*.8);const vn2=c.vx*nx+c.vy*ny;if(vn2<0){c.vx-=nx*vn2;c.vy-=ny*vn2}land(c,nx,ny);c.stand=clamp(a,0,1.7);c.standLock=false;c.psy=1;{const d=-sd(c.x,c.y)-CV;if(Math.abs(d)<.6){c.x-=nx*d;c.y-=ny*d}}return}}
+   const nx2=wx-Xs.x*(-c.dir*CH*.72)-Us.x*(-CV*.8),ny2=wy-Xs.y*(-c.dir*CH*.72)-Us.y*(-CV*.8);let fit=-1;for(const [lx,ly] of PTS)fit=Math.max(fit,sd(nx2+lx*Xs.x+ly*Us.x,ny2+lx*Xs.y+ly*Us.y));
+   if(fit<.15){   // only if the car laid flat there would fit (not wedged into a goal's back corner)
+   c.th=tth;c.x=nx2;c.y=ny2;const vn2=c.vx*nx+c.vy*ny;if(vn2<0){c.vx-=nx*vn2;c.vy-=ny*vn2}land(c,nx,ny);c.stand=clamp(a,0,1.7);c.standLock=false;c.psy=1;{const d=-sd(c.x,c.y)-CV;if(Math.abs(d)<.6){c.x-=nx*d;c.y-=ny*d}}return}}}
   if(wheels){if(c.jbuf>0){land(c,nx,ny);return}if(up>.975){land(c,nx,ny);return}   // wheels square to the surface: you're down
    const mc=normal(c.x,c.y),mx=mc.x,my=mc.y,uc=U.x*mx+U.y*my;c.setT=(c.setT||0)+dt;   // in a corner (floor meets ramp) two contacts disagree: settle against the surface under the middle of the car
    if(uc>.96||c.setT>.2){c.setT=0;land(c,mx,my);return}
@@ -263,8 +265,9 @@ function kickoff(){
  S.phase='count';S.cd=3;beepAt=4;
 }
 let beepAt=4;
-function startMatch(){S.score=[0,0];S.clock=MATCH;S.ot=false;cars.forEach(c=>c.stats={goals:0,shots:0,saves:0});kickoff();hideOv()}
+function startMatch(){S.free=false;S.score=[0,0];S.clock=MATCH;S.ot=false;cars.forEach(c=>c.stats={goals:0,shots:0,saves:0});kickoff();hideOv()}
 function goal(team){
+ if(S.free){S.phase='goal';S.goalT=1.5;ball.live=false;S.shake=.6;S.flash=1;explode(ball.x,ball.y,team);sfx.goal();banner('GOAL!','','#fff',1.2);return}   // free hit: no score, the ball comes back
  S.phase='goal';S.goalT=3.2;S.score[team]++;ball.live=false;S.slow=.5;S.shake=.8;S.flash=1;
  const t=ball.touch,tags=[];let who=null;
  if(t&&t.team===team){who=t;t.stats.goals++;if(ball.touchAir)tags.push('AERIAL');if(ball.touchFlip)tags.push('FLIP SHOT');}
@@ -275,8 +278,9 @@ function goal(team){
  banner('GOAL!',tags.join(' · '),TC[team],2.6);
  S.lastGoal=team;
 }
-function afterGoal(){if(S.ot){endMatch();return}if(S.clock<=0){if(S.score[0]===S.score[1]){S.ot=true;banner('OVERTIME','next goal wins','#fff',1.6)}else{endMatch();return}}kickoff()}
-function endMatch(){S.phase='over';const w=S.score[0]>S.score[1]?0:1;if(typeof offlineOver==='function')offlineOver(w)}
+function freeBall(){Object.assign(ball,{x:0,y:BR+7,vx:0,vy:0,w:0,touch:null,live:true});ball.px=ball.x;ball.py=ball.y}
+function afterGoal(){if(S.free){freeBall();S.phase='play';return}if(S.ot){endMatch();return}if(S.clock<=0){if(S.score[0]===S.score[1]){S.ot=true;banner('OVERTIME','next goal wins','#fff',1.6)}else{endMatch();return}}kickoff()}
+function endMatch(ff){S.phase='over';const w=ff?1:S.score[0]>S.score[1]?0:1;if(typeof offlineOver==='function')offlineOver(w,ff)}
 
 // ================= CPU =================
 function cpuInput(c,dt){
@@ -416,7 +420,7 @@ function tutUI(){const el=document.getElementById('tut');if(!TUT.on){el.style.di
   h+=`<div class="tring" style="right:${r.r-r.s/2-8}px;bottom:${r.b-r.s/2-8}px;width:${r.s+16}px;height:${r.s+16}px"><i></i><i></i>${tc?'':`<b>${kb[s.btn]}</b>`}${s.x2?'<u>×2</u>':''}${tc&&!s.stick?`<div class="thand tap">${HAND}</div>`:''}</div>`}
  h+=`<button id="tskip">SKIP ›</button>`;el.innerHTML=h;document.getElementById('tskip').onpointerdown=e=>{e.stopPropagation();tutFinish(true)}}
 function tutBase(){const m=cars[0];if(!TUTS[TUT.i].goal)Object.assign(ball,{x:0,y:-30,vx:0,vy:0,live:false});TUT.x0=m.x;TUT.n0=m.djN||0;TUT.f0=m.flipN||0;TUT.bt=0;TUT.rot=0;TUT.t=0;const s=TUTS[TUT.i];if(s.set)s.set();tutUI()}
-function startTutorial(){au();hideOv();TUT.on=true;TUT.i=0;TUT.wait=0;TUT.intro=true;S.score=[0,0];S.clock=MATCH;S.ot=false;cars.forEach(c=>c.stats={goals:0,shots:0,saves:0});kickoff();
+function startTutorial(){au();hideOv();S.free=false;TUT.on=true;TUT.i=0;TUT.wait=0;TUT.intro=true;S.score=[0,0];S.clock=MATCH;S.ot=false;cars.forEach(c=>c.stats={goals:0,shots:0,saves:0});kickoff();
  S.phase='play';const m=cars[0];m.x=-16;m.dir=1;m.prevJump=false;tutBase();S.pause=true}
 function tutTick(dt){if(TUT.intro)return;const m=cars[0];TUT.t+=dt;if(m.boosting)TUT.bt+=dt;if(!m.ground&&m.flipT<=0)TUT.rot+=Math.abs(m.w)*dt;
  if(TUT.wait>0){TUT.wait-=dt;if(TUT.wait<=0){TUT.i++;if(TUT.i>=TUTS.length){tutFinish(false);return}tutBase()}return}
@@ -449,7 +453,7 @@ function step(dt){
  if(S.phase==='menu'||S.phase==='over'){return}
  if(S.phase==='count'){S.cd-=dt/GS;const s=Math.ceil(S.cd);if(s<beepAt&&s>=1){beepAt=s;sfx.beep(false)}if(S.cd<=0){S.phase='play';sfx.beep(true);banner('GO!','','#fff',.6,true)}
   cars.forEach(c=>{if(human(c))humanInput(c);c.boost=100});return}
- if(S.phase==='play'&&!S.ot&&!TUT.on){S.clock=Math.max(0,S.clock-dt/GS);
+ if(S.phase==='play'&&!S.ot&&!TUT.on&&!S.free){S.clock=Math.max(0,S.clock-dt/GS);
   if(S.clock===0&&ball.y<BR+.3){if(S.score[0]!==S.score[1]){endMatch();return}S.ot=true;banner('OVERTIME','next goal wins','#fff',1.6);kickoff();return}}
  cpuPrep();
  for(const c of cars){if(TUT.on&&c!==cars[0])continue;if(S.phase==='play'){if(human(c))humanInput(c);else cpuInput(c,dt)}else{c.inp.sx=c.inp.sy=0;c.inp.jump=c.inp.boost=false}}
@@ -467,5 +471,5 @@ function physStep(dt){const tut=TUT.on;for(const c of cars){if(tut&&c!==cars[0])
 const oppOf=c=>{let b=null,bd=1e9;for(const o of cars)if(o.team!==c.team){const d=Math.abs(o.x-ball.x);if(d<bd){bd=d;b=o}}return b||c};
 
 
-  return { L, H, BR, CV, YB, GH, RB, MATCH, GS, STEP, MAXBOOST, cars, ball, S, mkCar, kickoff, physStep, cpuPrep, cpuInput, setDiff: d => { if (DIFF[d]) { diff = d; D = DIFF[d]; } }, setD: o => { D = o; } };
+  return { L, H, BR, CV, YB, GH, RB, MATCH, GS, STEP, MAXBOOST, cars, ball, S, mkCar, kickoff, physStep, cpuPrep, cpuInput, setDiff: d => { if (DIFF[d]) { diff = d; D = DIFF[d]; } }, setD: o => { D = o; }, sd, normal };
 }

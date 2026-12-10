@@ -20,49 +20,86 @@ const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 // Beat an equal and you go up about one division (+20); lose to one and you drop one. Upsets move more, expected results less.
 const START_MMR = 140, PLACEMENT = 5, SCALE = 200, K_RANKED = 40, K_PLACE = 70;
 const upgrade = u => { if (u.v === 2) return false; for (const m of [1, 2]) u['m' + m] = Math.max(0, Math.round(START_MMR + (u['m' + m] - 500) * .3)); u.v = 2; return true; };
-const pub = u => ({ n: u.n, m1: u.m1, m2: u.m2, g1: u.g1, g2: u.g2, w1: u.w1, w2: u.w2 });
+const pub = (u, pos) => ({ n: u.n, m1: u.m1, m2: u.m2, g1: u.g1, g2: u.g2, w1: u.w1, w2: u.w2, bk: !!u.h, p1: pos ? pos['1'].get(u.n) || 0 : 0, p2: pos ? pos['2'].get(u.n) || 0 : 0 });
+// ranked vs CPU (played on the player's own device): the CPU level follows your rank
+const BOT_FOR = m => m < 160 ? 'rookie' : m < 330 ? 'pro' : m < 480 ? 'allstar' : 'elite';
+const MATCH_REAL_S = 100;   // a full match takes ~2 minutes of real time; a win reported sooner than this is refused
 const cl = (v, a, b) => v < a ? a : v > b ? b : v;
 
 // ------------------------------------------------------------------ accounts
 export class OdAccounts {
-  constructor(state) { this.st = state.storage; this.tries = new Map(); this.lb = null; this.lbT = 0; }
+  constructor(state, env) { this.env = env; this.st = state.storage; this.tries = new Map(); this.lb = null; this.lbT = 0; }
   async user(tok) { if (typeof tok !== 'string' || !/^[a-f0-9]{48}$/.test(tok)) return null; const k = await this.st.get('t:' + await sha(tok)); if (!k) return null; const u = await this.st.get('u:' + k); return u ? { k, u } : null; }
   async issue(k) { const tok = hex(crypto.getRandomValues(new Uint8Array(24))); await this.st.put('t:' + await sha(tok), k); return tok; }
+  // the top 100 of each mode, refreshed at most once a minute; also gives "#3 in the world" for anyone in it
+  async pos() {
+    if (!this.lb || Date.now() - this.lbT > 60000) {
+      const all = [...(await this.st.list({ prefix: 'u:' })).values()];
+      const top = m => all.filter(u => u['g' + m] >= PLACEMENT).sort((a, z) => z['m' + m] - a['m' + m]).slice(0, 100).map(u => ({ n: u.n, m: u['m' + m], g: u['g' + m], w: u['w' + m] }));
+      this.lb = { '1': top(1), '2': top(2), players: all.length }; this.lbT = Date.now();
+      this.posMap = { '1': new Map(this.lb['1'].map((u, i) => [u.n, i + 1])), '2': new Map(this.lb['2'].map((u, i) => [u.n, i + 1])) };
+    }
+    return this.posMap;
+  }
+  apply(u, m, won, opp) {   // one ranked result against a rating of opp
+    const g = u['g' + m], exp = 1 / (1 + Math.pow(10, (opp - u['m' + m]) / SCALE)), K = g < PLACEMENT ? K_PLACE : K_RANKED;
+    let d = Math.round(K * (won - exp)); d = won ? cl(d, 6, 36) : cl(d, -36, -6);
+    const o = u['m' + m]; u['m' + m] = Math.max(0, o + d); u['g' + m] = g + 1; if (won) u['w' + m]++;
+    return { o, m: u['m' + m], g: u['g' + m], mode: m };
+  }
   async fetch(req) {
     if (req.method !== 'POST') return J({ error: 'post only' }, 405);
     const path = new URL(req.url).pathname.split('/').pop();
     let b; try { b = await req.json(); } catch (e) { return J({ error: 'bad json' }, 400); }
     b = b || {};
-    if (path === 'signup' || path === 'login') {
+    const now = Date.now();
+    if (path === 'claim') {   // Buckets-style: pick a free name and it's yours on this device
+      const name = String(b.name || '').trim(), k = name.toLowerCase();
+      if (!NAME_RE.test(name)) return J({ error: 'name' });
+      if (await this.st.get('u:' + k)) return J({ error: 'taken' });
+      const nu = { n: name, s: null, h: null, m1: START_MMR, m2: START_MMR, g1: 0, g2: 0, w1: 0, w2: 0, c: now, v: 2 };
+      await this.st.put('u:' + k, nu); this.lb = null;
+      return J({ ok: true, tok: await this.issue(k), prof: pub(nu) });
+    }
+    if (path === 'backup') {   // add (or change) a password so the account can be logged into anywhere
+      const r = await this.user(b.tok); if (!r) return J({ error: 'auth' });
+      const pass = String(b.pass || ''); if (pass.length < 4 || pass.length > 64) return J({ error: 'pass' });
+      r.u.s = hex(crypto.getRandomValues(new Uint8Array(16))); r.u.h = await pbkdf(pass, r.u.s); await this.st.put('u:' + r.k, r.u);
+      return J({ ok: true, prof: pub(r.u, await this.pos()) });
+    }
+    if (path === 'login') {
       const name = String(b.name || '').trim(), pass = String(b.pass || ''), k = name.toLowerCase();
       if (!NAME_RE.test(name)) return J({ error: 'name' });
-      if (pass.length < 4 || pass.length > 64) return J({ error: 'pass' });
-      // slow down password guessing: 8 tries per name every 5 minutes
-      const now = Date.now(), t = this.tries.get(k) || { n: 0, t: now }; if (now - t.t > 300000) { t.n = 0; t.t = now; }
-      if (path === 'login' && t.n >= 8) return J({ error: 'wait' });
+      const t = this.tries.get(k) || { n: 0, t: now }; if (now - t.t > 300000) { t.n = 0; t.t = now; }   // slow down password guessing: 8 tries per name every 5 minutes
+      if (t.n >= 8) return J({ error: 'wait' });
       const u = await this.st.get('u:' + k);
-      if (path === 'signup') {
-        if (u) return J({ error: 'taken' });
-        const s = hex(crypto.getRandomValues(new Uint8Array(16)));
-        const nu = { n: name, s, h: await pbkdf(pass, s), m1: START_MMR, m2: START_MMR, g1: 0, g2: 0, w1: 0, w2: 0, c: now, v: 2 };
-        if (await this.st.get('u:' + k)) return J({ error: 'taken' });
-        await this.st.put('u:' + k, nu); this.lb = null;
-        return J({ ok: true, tok: await this.issue(k), prof: pub(nu) });
-      }
+      if (u && !u.h) return J({ error: 'nobackup' });
       if (!u || await pbkdf(pass, u.s) !== u.h) { t.n++; this.tries.set(k, t); return J({ error: 'wrong' }); }
       this.tries.delete(k); if (upgrade(u)) await this.st.put('u:' + k, u);
-      return J({ ok: true, tok: await this.issue(k), prof: pub(u) });
+      return J({ ok: true, tok: await this.issue(k), prof: pub(u, await this.pos()) });
     }
-    if (path === 'me' || path === 'chk') { const r = await this.user(b.tok); if (!r) return J({ error: 'auth' }); if (upgrade(r.u)) await this.st.put('u:' + r.k, r.u); return J({ ok: true, prof: pub(r.u) }); }
+    if (path === 'me' || path === 'chk') { const r = await this.user(b.tok); if (!r) return J({ error: 'auth' }); if (upgrade(r.u)) await this.st.put('u:' + r.k, r.u); return J({ ok: true, prof: pub(r.u, path === 'me' ? await this.pos() : null) }); }
+    // ranked vs CPU: ask for a ticket before the match, hand it back with the result after
+    if (path === 'rstart') {
+      const r = await this.user(b.tok); if (!r) return J({ error: 'auth' }); const u = r.u, m = b.mode === '1v1' ? 1 : 2;
+      let pen = null; const old = await this.st.get('tk:' + r.k);
+      if (old && !old.done && now - old.t0 > 20000 && now - old.t0 < 6 * 3600e3) pen = this.apply(u, old.m, 0, old.bm);   // left the last ranked match early: it counts as a loss
+      const tk = { id: hex(crypto.getRandomValues(new Uint8Array(8))), m, t0: now, bm: u['m' + m], done: false };
+      await this.st.put('tk:' + r.k, tk); await this.st.put('u:' + r.k, u); if (pen) this.lb = null;
+      return J({ ok: true, tid: tk.id, bot: BOT_FOR(u['m' + m]), pen, prof: pub(u) });
+    }
+    if (path === 'rfin') {
+      const r = await this.user(b.tok); if (!r) return J({ error: 'auth' }); const u = r.u, tk = await this.st.get('tk:' + r.k);
+      if (!tk || tk.id !== b.tid || tk.done) return J({ error: 'ticket' });
+      const won = b.won === true, secs = (now - tk.t0) / 1000;
+      if (won && secs < (this.env && this.env.DEV ? 3 : MATCH_REAL_S)) return J({ error: 'early' });
+      if (!won && secs < 15) return J({ error: 'early' });
+      tk.done = true; await this.st.put('tk:' + r.k, tk);
+      const rr = this.apply(u, tk.m, won ? 1 : 0, tk.bm); await this.st.put('u:' + r.k, u); this.lb = null;
+      return J({ ok: true, rr, prof: pub(u, await this.pos()) });
+    }
     if (path === 'logout') { if (typeof b.tok === 'string') await this.st.delete('t:' + await sha(b.tok)); return J({ ok: true }); }
-    if (path === 'lb') {
-      if (!this.lb || Date.now() - this.lbT > 60000) {
-        const all = [...(await this.st.list({ prefix: 'u:' })).values()];
-        const top = m => all.filter(u => u['g' + m] >= PLACEMENT).sort((a, z) => z['m' + m] - a['m' + m]).slice(0, 50).map(u => ({ n: u.n, m: u['m' + m], g: u['g' + m], w: u['w' + m] }));
-        this.lb = { '1': top(1), '2': top(2), players: all.length }; this.lbT = Date.now();
-      }
-      return J({ ok: true, ...this.lb });
-    }
+    if (path === 'lb') { await this.pos(); return J({ ok: true, ...this.lb }); }
     // internal only (the worker never routes here): a ranked match ended
     if (path === 'res') {
       const m = b.mode === '1v1' ? 1 : 2, teams = b.teams, w = b.winner;
@@ -102,7 +139,7 @@ export class OdMatchmaker {
       const r = await askAcct(this.env, 'chk', { tok: d.tok }).catch(() => null);
       if (!r || !r.ok) { try { ws.send('{"t":"err","e":"auth"}'); ws.close(1000); } catch (e) {} return; }
       for (const m in this.q) this.q[m] = this.q[m].filter(e => { if (e.n.toLowerCase() === r.prof.n.toLowerCase()) { try { e.ws.close(1000); } catch (x) {} return false; } return true; });
-      me = { ws, n: r.prof.n, m: mode === '1v1' ? r.prof.m1 : r.prof.m2, t0: Date.now(), mode };
+      me = { ws, n: r.prof.n, m: mode === '1v1' ? r.prof.m1 : r.prof.m2, t0: Date.now(), mode, dev: String(d.dev || '').slice(0, 40) || Math.random() };
       this.q[mode].push(me); this.told = 0;
       this.kick();
     });
@@ -118,7 +155,7 @@ export class OdMatchmaker {
       for (let guard = 0; guard < 50 && this.q[mode].length; guard++) {
         const Q = this.q[mode].sort((a, b) => a.t0 - b.t0);
         const a = Q[0], wait = (now - a.t0) / 1000, range = 40 + wait * 8;   // widen the search the longer someone waits
-        const near = Q.filter(e => Math.abs(e.m - a.m) <= range);
+        const near = []; for (const e of Q) if (Math.abs(e.m - a.m) <= range && !near.some(x => x.dev === e.dev)) near.push(e);   // one per device: no boosting yourself with a second account
         if (near.length >= need) { this.go(mode, near.slice(0, need)); continue; }
         if (CPU_FILL_MS && now - a.t0 >= CPU_FILL_MS) { this.go(mode, mode === '1v1' ? [a] : near.slice(0, 3)); continue; }
         break;
@@ -220,7 +257,7 @@ export class OdRoom {
     const p = this.pl.get(id); if (!p || p.ws !== ws) return;
     p.seen = Date.now();
     if (d.t === 'i') { if (Array.isArray(d.k)) for (const e of d.k.slice(0, 40)) if (Array.isArray(e) && Number.isFinite(e[0]) && Number.isFinite(e[1])) p.q.push([Math.min(e[0] | 0, this.tk + 600), e[1] & 0x3ffff]); if (p.q.length > 400) p.q.splice(0, p.q.length - 400); return; }
-    if (d.t === 'p') return this.send(ws, { t: 'P', ts: d.ts, k: this.tk });
+    if (d.t === 'p') { if (Number.isFinite(d.r)) p.rtt = cl(d.r | 0, 0, 2000); return this.send(ws, { t: 'P', ts: d.ts, k: this.tk }); }
     this.lastAct = Date.now();
     if (d.t === 'leave') { this.remove(id); try { ws.close(1000); } catch (e) {} return; }
     if (d.t === 'ff') return this.forfeit(p);
@@ -311,6 +348,7 @@ export class OdRoom {
       this.sinceSnap = 0; const ch = this.discover(); const s = this.snap(); s.t = 's';
       if (ch || this.tk % 264 < SNAP_EVERY) s.keys = { c: this.KC, b: this.KB, v: this.kv };
       if (this.ev.length) { s.ev = this.ev; this.ev = []; }
+      if (this.tk % 264 < SNAP_EVERY) s.pg = this.W.cars.map(c => { const p = this.pl.get(c.pid); return p && !p.cpu ? (p.ws ? p.rtt | 0 : -1) : -2; });   // everyone's ping, every ~2s
       this.all(s);
     }
     if (this.overAt && now - this.overAt > 9000) this.afterGame();

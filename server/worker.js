@@ -26,7 +26,7 @@ const odOrigin = (req, env) => { const o = req.headers.get('Origin') || ''; retu
 async function overdrive(req, env, url) {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
   if (!odOrigin(req, env)) return new Response('unofficial copy of the game', { status: 403, headers: CORS });
-  const a = url.pathname.match(/^\/od\/api\/(signup|login|me|logout|lb)$/);
+  const a = url.pathname.match(/^\/od\/api\/(claim|backup|login|me|logout|lb|rstart|rfin)$/);
   if (a) { const res = await env.ODACC.get(env.ODACC.idFromName('global')).fetch(req); const h = new Headers(res.headers); for (const k in CORS) h.set(k, CORS[k]); return new Response(res.body, { status: res.status, headers: h }); }
   const g = url.pathname.match(/^\/od\/g\/([A-Za-z0-9]{4,12})$/);
   if (g) return env.ODROOM.get(env.ODROOM.idFromName(g[1].toUpperCase())).fetch(req);

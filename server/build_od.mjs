@@ -14,7 +14,7 @@ export function makeOdSim(layout){
   const P = () => {}, explode = () => {}, banner = () => {}, hideOv = () => {}, jumpFx = () => {}, landFx = () => {}, djFx = () => {}, sparks = () => {}, dust = () => {};
   const toScreen = () => ({ ok: false }), stick = { x: 0, y: 0 }, btn = {}; let rollTap = false;
 ${sim}
-  return { L, H, BR, CV, YB, GH, RB, MATCH, GS, STEP, MAXBOOST, cars, ball, S, mkCar, kickoff, physStep, cpuPrep, cpuInput, setDiff: d => { if (DIFF[d]) { diff = d; D = DIFF[d]; } }, setD: o => { D = o; } };
+  return { L, H, BR, CV, YB, GH, RB, MATCH, GS, STEP, MAXBOOST, cars, ball, S, mkCar, kickoff, physStep, cpuPrep, cpuInput, setDiff: d => { if (DIFF[d]) { diff = d; D = DIFF[d]; } }, setD: o => { D = o; }, sd, normal };
 }
 `;
 fs.writeFileSync(new URL('./od_sim.js', import.meta.url), out);
