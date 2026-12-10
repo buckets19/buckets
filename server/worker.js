@@ -38,6 +38,10 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === '/ping') return new Response('ok', { headers: CORS });
+    if (url.pathname === '/stats') {   // owner-only player counts (no names): needs the STATS_KEY secret
+      if (!env.STATS_KEY || req.headers.get('x-stats-key') !== env.STATS_KEY) return new Response('no', { status: 403 });
+      return env.PROFILES.get(env.PROFILES.idFromName('global')).fetch(new Request('https://p/stats', { method: 'POST', body: '{}' }));
+    }
     if (url.pathname.startsWith('/od/')) return overdrive(req, env, url);
     if ((url.pathname.startsWith('/api/') || url.pathname.startsWith('/g/') || url.pathname === '/mm' || url.pathname.startsWith('/room/')) && req.method !== 'OPTIONS' && !okOrigin(req, env))
       return new Response('unofficial copy of the game', { status: 403, headers: CORS });

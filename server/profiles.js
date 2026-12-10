@@ -149,6 +149,23 @@ export class Profiles {
       if (b.reset) { p.rr = 0; p.g = 0; p.w = 0; p.st = 0; p.b = 0; }
       await this.st.put('p:' + id, p); this.lb = null; return J({ ok: true, rr: p.rr });
     }
+    // ---- internal: anonymous player counts for the owner (the worker checks the key)
+    if (path === '/stats') {
+      const ny = t => new Date(t - 5 * 3600e3).toISOString().slice(0, 10), now = Date.now();
+      const P = await this.st.list({ prefix: 'p:' }), Wl = await this.st.list({ prefix: 'w:' });
+      const seen = {}, login = {}, act = { d1: 0, d3: 0, d7: 0, d14: 0, d30: 0 }, rr = {}, gm = { '0': 0, '1-9': 0, '10-49': 0, '50-99': 0, '100-199': 0, '200+': 0 }, streak = {};
+      let players = 0, moved = 0, ranked = 0, games = 0, wins = 0; const coins = [], gems = [], items = [];
+      for (const [k, x] of P) { if (x.movedTo) { moved++; continue; } players++;
+        const W = Wl.get('w:' + k.slice(2)), last = Math.max(x.t || 0, W && W.t || 0);
+        if (last) { const d = ny(last); seen[d] = (seen[d] || 0) + 1; for (const [n, key] of [[1, 'd1'], [3, 'd3'], [7, 'd7'], [14, 'd14'], [30, 'd30']]) if (now - last < n * 864e5) act[key]++; }
+        const g = x.g | 0; games += g; wins += x.w | 0; if (g) ranked++;
+        gm[g === 0 ? '0' : g < 10 ? '1-9' : g < 50 ? '10-49' : g < 100 ? '50-99' : g < 200 ? '100-199' : '200+']++;
+        if (g) { const b = Math.min(1500, Math.floor((x.rr | 0) / 100) * 100); rr[b] = (rr[b] || 0) + 1; }
+        if (W) { coins.push(W.c | 0); gems.push(W.g | 0); items.push(itemCount(W)); if (W.login && W.login.last) { login[W.login.last] = (login[W.login.last] || 0) + 1; streak[W.login.streak | 0] = (streak[W.login.streak | 0] || 0) + 1; } } }
+      const med = a => { a.sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; }, top = a => a.length ? a[a.length - 1] : 0;
+      return J({ ok: true, players, moved, wallets: Wl.size, ranked, games, wins, active: act, lastSeenByDay: seen, lastLoginByDay: login, rankBuckets: rr, gamesPerPlayer: gm, loginStreak: streak,
+        coins: { med: med(coins), max: top(coins) }, gems: { med: med(gems), max: top(gems) }, items: { med: med(items), max: top(items) } });
+    }
     // ---- internal (game server only; not reachable from outside): look up / record ranked results
     if (path === '/w/game') {
       const m = await this.mult(), out = {};
